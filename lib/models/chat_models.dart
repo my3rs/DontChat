@@ -1,0 +1,397 @@
+enum MessageRole { user, assistant }
+
+enum ToolExecutionStatus { running, completed, failed }
+
+enum ThreadFilter { all, favorited, agent }
+
+enum ThinkingLevel {
+  off,
+  low,
+  medium,
+  high,
+  max;
+
+  bool get isEnabled => this != ThinkingLevel.off;
+
+  /// Wire value expected by `pi --thinking <level>` and RPC `set_thinking_level`.
+  String get piValue => name;
+
+  int get levelBars => switch (this) {
+        ThinkingLevel.off => 0,
+        ThinkingLevel.low => 1,
+        ThinkingLevel.medium => 2,
+        ThinkingLevel.high => 3,
+        ThinkingLevel.max => 4,
+      };
+
+  String get label => switch (this) {
+        ThinkingLevel.off => '关闭',
+        ThinkingLevel.low => '低',
+        ThinkingLevel.medium => '中',
+        ThinkingLevel.high => '高',
+        ThinkingLevel.max => '最大',
+      };
+
+  String get shortLabel => switch (this) {
+        ThinkingLevel.off => '关',
+        ThinkingLevel.low => '低',
+        ThinkingLevel.medium => '中',
+        ThinkingLevel.high => '高',
+        ThinkingLevel.max => '最大',
+      };
+
+  String get description => switch (this) {
+        ThinkingLevel.off => '直接回复，不启用推理过程',
+        ThinkingLevel.low => '轻量思考，响应更快',
+        ThinkingLevel.medium => '均衡思考，适合大多数问题',
+        ThinkingLevel.high => '深度推理，适合复杂分析与编程',
+        ThinkingLevel.max => '极致思考预算，全力攻克难题',
+      };
+
+  static ThinkingLevel fromName(
+    String? value, {
+    ThinkingLevel fallback = ThinkingLevel.medium,
+  }) {
+    if (value == null || value.isEmpty) return fallback;
+    return ThinkingLevel.values.firstWhere(
+      (e) => e.name == value,
+      orElse: () => fallback,
+    );
+  }
+}
+
+class ModelInfo {
+  const ModelInfo({
+    required this.id,
+    required this.name,
+    required this.providerId,
+    required this.providerName,
+    this.uid = '',
+    this.isLocal = false,
+    this.supportsThinking = false,
+    this.supportsVision = true,
+    this.contextWindow = 128000,
+    this.maxTokens = 16384,
+    this.enabled = true,
+  });
+
+  final String id;
+  final String name;
+  final String providerId;
+  final String providerName;
+  final String uid;
+  final bool isLocal;
+  final bool supportsThinking;
+  final bool supportsVision;
+  final int contextWindow;
+  final int maxTokens;
+  final bool enabled;
+
+  /// Human-readable label shown in selectors (falls back to [id] when nickname is blank).
+  String get displayName => name.trim().isNotEmpty ? name.trim() : id.trim();
+
+  /// Pi CLI `--model` format: `<provider>/<model-id>`
+  String get piModelSpec => '$providerId/${id.trim()}';
+
+  ModelInfo copyWith({
+    String? id,
+    String? name,
+    String? uid,
+    bool? isLocal,
+    bool? supportsThinking,
+    bool? supportsVision,
+    int? contextWindow,
+    int? maxTokens,
+    bool? enabled,
+  }) =>
+      ModelInfo(
+        id: id ?? this.id,
+        name: name ?? this.name,
+        providerId: providerId,
+        providerName: providerName,
+        uid: uid ?? this.uid,
+        isLocal: isLocal ?? this.isLocal,
+        supportsThinking: supportsThinking ?? this.supportsThinking,
+        supportsVision: supportsVision ?? this.supportsVision,
+        contextWindow: contextWindow ?? this.contextWindow,
+        maxTokens: maxTokens ?? this.maxTokens,
+        enabled: enabled ?? this.enabled,
+      );
+}
+
+class ProviderConfig {
+  const ProviderConfig({
+    required this.id,
+    required this.name,
+    required this.description,
+    required this.badgeText,
+    required this.baseUrl,
+    required this.apiKeyEnvVar,
+    this.apiKey = '',
+    this.enabled = true,
+    this.isLocal = false,
+    this.isCustom = false,
+    this.latencyMs,
+    required this.models,
+  });
+
+  final String id;
+  final String name;
+  final String description;
+  final String badgeText;
+  final String baseUrl;
+  final String apiKeyEnvVar;
+  final String apiKey;
+  final bool enabled;
+  final bool isLocal;
+  final bool isCustom;
+  final int? latencyMs;
+  final List<ModelInfo> models;
+
+  ProviderConfig copyWith({
+    String? baseUrl,
+    String? apiKey,
+    bool? enabled,
+    int? latencyMs,
+    List<ModelInfo>? models,
+  }) {
+    return ProviderConfig(
+      id: id,
+      name: name,
+      description: description,
+      badgeText: badgeText,
+      baseUrl: baseUrl ?? this.baseUrl,
+      apiKeyEnvVar: apiKeyEnvVar,
+      apiKey: apiKey ?? this.apiKey,
+      enabled: enabled ?? this.enabled,
+      isLocal: isLocal,
+      isCustom: isCustom,
+      latencyMs: latencyMs ?? this.latencyMs,
+      models: models ?? this.models,
+    );
+  }
+}
+
+class ToolCallItem {
+  const ToolCallItem({
+    required this.id,
+    required this.name,
+    required this.summary,
+    this.output,
+    this.status = ToolExecutionStatus.running,
+  });
+
+  final String id;
+  final String name;
+  final String summary;
+  final String? output;
+  final ToolExecutionStatus status;
+
+  ToolCallItem copyWith({
+    String? summary,
+    String? output,
+    ToolExecutionStatus? status,
+  }) {
+    return ToolCallItem(
+      id: id,
+      name: name,
+      summary: summary ?? this.summary,
+      output: output ?? this.output,
+      status: status ?? this.status,
+    );
+  }
+}
+
+class ArtifactItem {
+  const ArtifactItem({
+    required this.id,
+    required this.title,
+    required this.language,
+    required this.code,
+    this.subtitle,
+  });
+
+  final String id;
+  final String title;
+  final String language;
+  final String code;
+  final String? subtitle;
+}
+
+class ChatMessage {
+  const ChatMessage({
+    required this.id,
+    required this.role,
+    required this.content,
+    required this.createdAt,
+    this.thinking = '',
+    this.isStreaming = false,
+    this.toolCalls = const [],
+    this.artifact,
+    this.modelName,
+    this.errorMessage,
+  });
+
+  final String id;
+  final MessageRole role;
+  final String content;
+  final DateTime createdAt;
+  final String thinking;
+  final bool isStreaming;
+  final List<ToolCallItem> toolCalls;
+  final ArtifactItem? artifact;
+  final String? modelName;
+  final String? errorMessage;
+
+  ChatMessage copyWith({
+    String? id,
+    String? content,
+    String? thinking,
+    bool? isStreaming,
+    List<ToolCallItem>? toolCalls,
+    ArtifactItem? artifact,
+    String? modelName,
+    String? errorMessage,
+    bool clearErrorMessage = false,
+  }) {
+    return ChatMessage(
+      id: id ?? this.id,
+      role: role,
+      content: content ?? this.content,
+      createdAt: createdAt,
+      thinking: thinking ?? this.thinking,
+      isStreaming: isStreaming ?? this.isStreaming,
+      toolCalls: toolCalls ?? this.toolCalls,
+      artifact: artifact ?? this.artifact,
+      modelName: modelName ?? this.modelName,
+      errorMessage:
+          clearErrorMessage ? null : (errorMessage ?? this.errorMessage),
+    );
+  }
+}
+
+class ConversationThread {
+  const ConversationThread({
+    required this.id,
+    required this.title,
+    required this.updatedAt,
+    required this.messages,
+    this.favorited = false,
+    this.agentEnabled = true,
+    this.workingDirectory,
+    this.modelSpec,
+    this.parentThreadId,
+    this.parentThreadTitle,
+    this.branchSourceMessageId,
+    this.branchMessageCount,
+  });
+
+  final String id;
+  final String title;
+  final DateTime updatedAt;
+  final List<ChatMessage> messages;
+  final bool favorited;
+  final bool agentEnabled;
+  final String? workingDirectory;
+  final String? modelSpec;
+  final String? parentThreadId;
+  final String? parentThreadTitle;
+  final String? branchSourceMessageId;
+  final int? branchMessageCount;
+
+  bool get isBranch => parentThreadId != null && parentThreadId!.isNotEmpty;
+
+  String get preview {
+    if (messages.isEmpty) return '空对话 · 输入消息开始';
+    final text = messages.last.content.replaceAll('\n', ' ').trim();
+    return text.isEmpty ? '正在思考...' : text;
+  }
+
+  ConversationThread copyWith({
+    String? title,
+    DateTime? updatedAt,
+    List<ChatMessage>? messages,
+    bool? favorited,
+    bool? agentEnabled,
+    String? workingDirectory,
+    String? modelSpec,
+    String? parentThreadId,
+    String? parentThreadTitle,
+    String? branchSourceMessageId,
+    int? branchMessageCount,
+  }) {
+    return ConversationThread(
+      id: id,
+      title: title ?? this.title,
+      updatedAt: updatedAt ?? this.updatedAt,
+      messages: messages ?? this.messages,
+      favorited: favorited ?? this.favorited,
+      agentEnabled: agentEnabled ?? this.agentEnabled,
+      workingDirectory: workingDirectory ?? this.workingDirectory,
+      modelSpec: modelSpec ?? this.modelSpec,
+      parentThreadId: parentThreadId ?? this.parentThreadId,
+      parentThreadTitle: parentThreadTitle ?? this.parentThreadTitle,
+      branchSourceMessageId:
+          branchSourceMessageId ?? this.branchSourceMessageId,
+      branchMessageCount: branchMessageCount ?? this.branchMessageCount,
+    );
+  }
+}
+
+class McpServerConfig {
+  const McpServerConfig({
+    required this.id,
+    required this.name,
+    required this.command,
+    required this.description,
+    this.enabled = true,
+  });
+
+  final String id;
+  final String name;
+  final String command;
+  final String description;
+  final bool enabled;
+
+  McpServerConfig copyWith({bool? enabled}) => McpServerConfig(
+        id: id,
+        name: name,
+        command: command,
+        description: description,
+        enabled: enabled ?? this.enabled,
+      );
+}
+
+class PendingApprovalRequest {
+  const PendingApprovalRequest({
+    required this.id,
+    required this.title,
+    required this.message,
+  });
+
+  final String id;
+  final String title;
+  final String message;
+}
+
+class ChatAttachment {
+  const ChatAttachment({
+    required this.path,
+    required this.name,
+    required this.sizeBytes,
+    this.isImage = false,
+  });
+
+  final String path;
+  final String name;
+  final int sizeBytes;
+  final bool isImage;
+
+  String get formattedSize {
+    if (sizeBytes < 1024) return '${sizeBytes}B';
+    if (sizeBytes < 1024 * 1024) {
+      return '${(sizeBytes / 1024).toStringAsFixed(1)}KB';
+    }
+    return '${(sizeBytes / (1024 * 1024)).toStringAsFixed(1)}MB';
+  }
+}
