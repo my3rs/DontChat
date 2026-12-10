@@ -11,6 +11,7 @@ import '../../core/theme/dontchat_theme.dart';
 import '../../core/widgets/bento_pill_segment_bar.dart';
 import '../../core/widgets/m3e_widgets.dart';
 import '../../core/widgets/window_drag_area.dart';
+import '../../data/network/provider_probe_service.dart';
 import '../../data/network/web_search_service.dart';
 import '../../models/chat_models.dart';
 import '../../state/app_state.dart';
@@ -2717,4 +2718,502 @@ class _AppearanceTab extends StatelessWidget {
       ],
     );
   }
+}
+
+class _AddProviderDialogResult {
+  const _AddProviderDialogResult({
+    required this.name,
+    required this.baseUrl,
+    required this.apiKey,
+    required this.defaultModelId,
+  });
+
+  final String name;
+  final String baseUrl;
+  final String apiKey;
+  final String defaultModelId;
+}
+
+/// 添加供应商弹窗：独立管理控制器生命周期，避免关闭退场动画期间提前释放已获焦控制器。
+class _AddProviderDialog extends StatefulWidget {
+  const _AddProviderDialog({required this.format});
+
+  final ProviderApiFormat format;
+
+  @override
+  State<_AddProviderDialog> createState() => _AddProviderDialogState();
+}
+
+class _AddProviderDialogState extends State<_AddProviderDialog> {
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _urlCtrl;
+  late final TextEditingController _keyCtrl;
+  late final TextEditingController _modelCtrl;
+  bool _obscureKey = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameCtrl = TextEditingController();
+    _urlCtrl = TextEditingController(text: widget.format.defaultBaseUrl);
+    _keyCtrl = TextEditingController();
+    _modelCtrl = TextEditingController();
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _urlCtrl.dispose();
+    _keyCtrl.dispose();
+    _modelCtrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final name = _nameCtrl.text.trim();
+    final url = _urlCtrl.text.trim();
+    if (name.isEmpty || url.isEmpty) return;
+    Navigator.of(context).pop(
+      _AddProviderDialogResult(
+        name: name,
+        baseUrl: url,
+        apiKey: _keyCtrl.text,
+        defaultModelId: _modelCtrl.text,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dc = context.dc;
+    final format = widget.format;
+    return Dialog(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: Padding(
+          padding: const EdgeInsets.all(22),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '添加 ${format.label} 供应商',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        color: dc.textPrimary,
+                      ),
+                    ),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: dc.accentSoft,
+                      borderRadius: BorderRadius.circular(
+                        DontChatTokens.radiusBadge,
+                      ),
+                    ),
+                    child: Text(
+                      format.label,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: dc.accentFg,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                format.menuSubtitle,
+                style: TextStyle(fontSize: 12.5, color: dc.textSecondary),
+              ),
+              const SizedBox(height: 16),
+              _buildProviderDialogField(
+                context,
+                '名称',
+                _nameCtrl,
+                hint: format.nameHint,
+              ),
+              const SizedBox(height: 10),
+              _buildProviderDialogField(
+                context,
+                'API Base URL',
+                _urlCtrl,
+                hint: format.defaultBaseUrl,
+                mono: true,
+              ),
+              const SizedBox(height: 10),
+              _buildProviderDialogField(
+                context,
+                'API Key（可选）',
+                _keyCtrl,
+                hint: format.apiKeyHint,
+                obscure: _obscureKey,
+                mono: true,
+                suffixIcon: _buildApiKeyVisibilityToggle(
+                  context,
+                  obscure: _obscureKey,
+                  onToggle: () => setState(() => _obscureKey = !_obscureKey),
+                ),
+              ),
+              const SizedBox(height: 10),
+              _buildProviderDialogField(
+                context,
+                '默认模型 ID（可选）',
+                _modelCtrl,
+                hint: format.defaultModelHint,
+                mono: true,
+              ),
+              const SizedBox(height: 20),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  M3ePillButton(
+                    label: '取消',
+                    variant: M3eButtonVariant.surface,
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                  const SizedBox(width: 8),
+                  M3ePillButton(
+                    label: '添加',
+                    variant: M3eButtonVariant.filled,
+                    onPressed: _submit,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _EditProviderDialogResult {
+  const _EditProviderDialogResult({
+    required this.name,
+    required this.apiFormat,
+    required this.apiKey,
+    required this.baseUrl,
+    this.probedLatencyMs,
+  });
+
+  final String name;
+  final ProviderApiFormat apiFormat;
+  final String apiKey;
+  final String baseUrl;
+  final int? probedLatencyMs;
+}
+
+/// 编辑已有供应商配置弹窗：支持修改名称、切换协议格式、配置凭证及连通性诊断。
+class _EditProviderConfigDialog extends StatefulWidget {
+  const _EditProviderConfigDialog({
+    required this.provider,
+    required this.onProbeDraft,
+  });
+
+  final ProviderConfig provider;
+  final Future<ProviderProbeResult> Function(ProviderConfig draft) onProbeDraft;
+
+  @override
+  State<_EditProviderConfigDialog> createState() =>
+      _EditProviderConfigDialogState();
+}
+
+class _EditProviderConfigDialogState extends State<_EditProviderConfigDialog> {
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _keyCtrl;
+  late final TextEditingController _urlCtrl;
+  late ProviderApiFormat _selectedFormat;
+  bool _obscureKey = true;
+  bool _isProbing = false;
+  String? _probeMessage;
+  int? _probedLatencyMs;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameCtrl = TextEditingController(text: widget.provider.name);
+    _keyCtrl = TextEditingController(text: widget.provider.apiKey);
+    _urlCtrl = TextEditingController(text: widget.provider.baseUrl);
+    _selectedFormat = widget.provider.apiFormat;
+    if (widget.provider.latencyMs != null) {
+      _probeMessage = '上次检测延迟 ${widget.provider.latencyMs}ms';
+    }
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _keyCtrl.dispose();
+    _urlCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _runProbe() async {
+    if (_isProbing) return;
+    setState(() {
+      _isProbing = true;
+      _probeMessage = '正在检测连通性...';
+    });
+    final draft = widget.provider.copyWith(
+      name: _nameCtrl.text.trim().isNotEmpty
+          ? _nameCtrl.text.trim()
+          : widget.provider.name,
+      apiFormat: _selectedFormat,
+      apiKey: _keyCtrl.text,
+      baseUrl: _urlCtrl.text.trim(),
+    );
+    final result = await widget.onProbeDraft(draft);
+    if (!mounted) return;
+    setState(() {
+      _isProbing = false;
+      _probeMessage = result.message;
+      if (result.ok) {
+        _probedLatencyMs = result.latencyMs;
+      }
+    });
+  }
+
+  void _save() {
+    final name = _nameCtrl.text.trim();
+    final url = _urlCtrl.text.trim();
+    if (name.isEmpty || url.isEmpty) return;
+    Navigator.of(context).pop(
+      _EditProviderDialogResult(
+        name: name,
+        apiFormat: _selectedFormat,
+        apiKey: _keyCtrl.text,
+        baseUrl: url,
+        probedLatencyMs: _probedLatencyMs,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dc = context.dc;
+    return Dialog(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 460),
+        child: Padding(
+          padding: const EdgeInsets.all(22),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '编辑「${widget.provider.name}」配置',
+                style: context.dcText.titleMedium?.copyWith(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                  color: dc.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '环境变量 ${_selectedFormat.defaultApiKeyEnvVar} · API Key 安全存入系统钥匙串',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: dc.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 16),
+              Text(
+                '接口格式',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: dc.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 6),
+              BentoPillSegmentBar<ProviderApiFormat>(
+                selected: _selectedFormat,
+                items: [
+                  for (final f in ProviderApiFormat.values) (f, f.label),
+                ],
+                onChanged: (nextFormat) {
+                  setState(() {
+                    final prevDefault = _selectedFormat.defaultBaseUrl;
+                    _selectedFormat = nextFormat;
+                    final curUrl = _urlCtrl.text.trim();
+                    if (curUrl.isEmpty || curUrl == prevDefault) {
+                      _urlCtrl.text = nextFormat.defaultBaseUrl;
+                    }
+                  });
+                },
+              ),
+              const SizedBox(height: 12),
+              _buildProviderDialogField(
+                context,
+                '供应商名称',
+                _nameCtrl,
+                hint: _selectedFormat.nameHint,
+              ),
+              const SizedBox(height: 12),
+              _buildProviderDialogField(
+                context,
+                'API Key',
+                _keyCtrl,
+                hint: _selectedFormat.apiKeyHint,
+                obscure: _obscureKey,
+                mono: true,
+                suffixIcon: _buildApiKeyVisibilityToggle(
+                  context,
+                  obscure: _obscureKey,
+                  onToggle: () => setState(() => _obscureKey = !_obscureKey),
+                ),
+              ),
+              const SizedBox(height: 12),
+              _buildProviderDialogField(
+                context,
+                'API Base URL',
+                _urlCtrl,
+                hint: _selectedFormat.defaultBaseUrl,
+                mono: true,
+              ),
+              const SizedBox(height: 14),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: dc.canvasBg,
+                  borderRadius: BorderRadius.circular(DontChatTokens.radiusMd),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '连接诊断',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: dc.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _probeMessage ?? '使用当前输入参数检测接口连通性',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: dc.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    M3ePillButton(
+                      label: _isProbing ? '检测中' : '检测连通',
+                      variant: M3eButtonVariant.surface,
+                      compact: true,
+                      loading: _isProbing,
+                      onPressed: _isProbing ? null : _runProbe,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 20),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  M3ePillButton(
+                    label: '取消',
+                    variant: M3eButtonVariant.surface,
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                  const SizedBox(width: 8),
+                  M3ePillButton(
+                    label: '保存',
+                    variant: M3eButtonVariant.filled,
+                    onPressed: _save,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+Widget _buildApiKeyVisibilityToggle(
+  BuildContext context, {
+  required bool obscure,
+  required VoidCallback onToggle,
+}) {
+  final dc = context.dc;
+  return Semantics(
+    button: true,
+    label: obscure ? '显示 API Key' : '隐藏 API Key',
+    child: Tooltip(
+      message: obscure ? '显示密钥' : '隐藏密钥',
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          onTap: onToggle,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: Icon(
+              obscure ? LucideIcons.eye : LucideIcons.eyeOff,
+              size: 15,
+              color: dc.textSecondary,
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+Widget _buildProviderDialogField(
+  BuildContext context,
+  String label,
+  TextEditingController controller, {
+  String? hint,
+  bool obscure = false,
+  bool mono = false,
+  Widget? suffixIcon,
+}) {
+  final dc = context.dc;
+  return Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Text(
+        label,
+        style: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+          color: dc.textSecondary,
+        ),
+      ),
+      const SizedBox(height: 5),
+      _M3eFilledField(
+        controller: controller,
+        obscureText: obscure,
+        mono: mono,
+        hintText: hint,
+        suffixIcon: suffixIcon,
+        onChanged: (_) {},
+      ),
+    ],
+  );
 }
