@@ -11,6 +11,7 @@ import 'package:path/path.dart' as p;
 import '../../core/theme/dontchat_colors.dart';
 import '../../core/theme/dontchat_theme.dart';
 import '../../core/widgets/m3e_widgets.dart';
+import '../../core/workspace/default_workspace.dart';
 import '../../models/chat_models.dart';
 import '../../state/app_state.dart';
 import 'message_turn_widget.dart';
@@ -216,6 +217,15 @@ class _ChatSurfaceState extends ConsumerState<ChatSurface>
     }
   }
 
+  Future<void> _revealWorkspaceInFileManager() async {
+    final dir = ref.read(appStateProvider).activeThread.workingDirectory;
+    await openWorkspaceInFileManager(dir);
+  }
+
+  void _resetWorkspaceToDefault() {
+    ref.read(appStateProvider.notifier).setActiveThreadWorkingDirectory(null);
+  }
+
   void _handleSend() {
     if (ref.read(appStateProvider).isGenerating) return;
     final text = _composerController.text.trim();
@@ -331,8 +341,6 @@ class _ChatSurfaceState extends ConsumerState<ChatSurface>
           Column(
             children: [
               _buildHeader(context, state, notifier),
-              if (thread.isBranch)
-                _buildBranchOriginBar(context, state, notifier, thread),
               Expanded(
                 child: Stack(
                   children: [
@@ -698,54 +706,6 @@ class _ChatSurfaceState extends ConsumerState<ChatSurface>
     );
   }
 
-  Widget _buildBranchOriginBar(
-    BuildContext context,
-    AppState state,
-    AppStateNotifier notifier,
-    ConversationThread thread,
-  ) {
-    final dc = context.dc;
-    final parentThread = state.threads
-        .where((t) => t.id == thread.parentThreadId)
-        .firstOrNull;
-    final parentTitle =
-        parentThread?.title ?? thread.parentThreadTitle ?? '原对话';
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
-      decoration: BoxDecoration(
-        color: dc.slotBg.withValues(alpha: 0.65),
-        border: Border(bottom: BorderSide(color: dc.dividerSoft)),
-      ),
-      child: Row(
-        children: [
-          Icon(LucideIcons.gitBranch, size: 13, color: dc.accentFg),
-          const SizedBox(width: 7),
-          Expanded(
-            child: Text(
-              '分支自「$parentTitle」',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12,
-                color: dc.textSecondary,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ),
-          if (parentThread != null)
-            M3ePillButton(
-              label: '返回原对话',
-              icon: LucideIcons.arrowUpLeft,
-              variant: M3eButtonVariant.tonal,
-              compact: true,
-              onPressed: () => notifier.selectThread(parentThread.id),
-            ),
-        ],
-      ),
-    );
-  }
-
   Widget _buildFloatingComposerDock(
     BuildContext context,
     AppState state,
@@ -905,52 +865,75 @@ class _ChatSurfaceState extends ConsumerState<ChatSurface>
                 ),
                 const SizedBox(height: 10),
                 Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
                     Expanded(
-                      child: Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           _ComposerPillToggle(
-                            icon: LucideIcons.globe,
-                            label: '联网搜索',
-                            active: _webSearchOn,
-                            onTap: () =>
-                                setState(() => _webSearchOn = !_webSearchOn),
-                          ),
-                          _ThinkingComposerPill(
-                            level: state.thinkingLevel,
-                            lastActiveLevel: state.lastActiveThinkingLevel,
-                            onToggle: notifier.toggleThinking,
-                            onSelectLevel: notifier.setThinkingLevel,
-                          ),
-                          _ComposerPillToggle(
-                            icon: LucideIcons.terminal,
-                            label: agentEnabled ? '本地工具' : '仅对话',
-                            active: agentEnabled,
-                            tooltip: agentEnabled
-                                ? '已授予本地文件与终端操作权限（点击切回仅对话）'
-                                : '当前为纯对话模式（点击开启本地文件与终端工具）',
-                            onTap: notifier.toggleActiveThreadAgentMode,
-                          ),
-                          _ComposerPillToggle(
-                            icon: LucideIcons.folderOpen,
-                            label: state.activeThread.workingDirectory != null
-                                ? p.basename(
-                                    state.activeThread.workingDirectory!,
-                                  )
-                                : '工作区',
-                            active: state.activeThread.workingDirectory != null,
-                            onTap: _pickWorkspaceDirectory,
-                          ),
-                          _ComposerPillToggle(
+                            key: const ValueKey('composer_attach_button'),
                             icon: LucideIcons.paperclip,
                             label: state.pendingAttachments.isEmpty
-                                ? '附件'
-                                : '附件 · ${state.pendingAttachments.length}',
+                                ? ''
+                                : '${state.pendingAttachments.length}',
                             active: state.pendingAttachments.isNotEmpty,
-                            tooltip: '选择图片、PDF 或代码文件（也可直接拖入窗口）',
+                            tooltip: state.pendingAttachments.isEmpty
+                                ? '添加附件（图片、PDF 或代码文件，也可直接拖入窗口）'
+                                : '已添加 ${state.pendingAttachments.length} 个附件（点击继续添加）',
                             onTap: _pickAttachments,
+                          ),
+                          SizedBox(
+                            height: 30,
+                            child: Center(
+                              child: Container(
+                                width: 1,
+                                height: 16,
+                                margin: const EdgeInsets.symmetric(horizontal: 6),
+                                color: dc.dividerSoft,
+                              ),
+                            ),
+                          ),
+                          Expanded(
+                            child: _ComposerStandardButtonGroup(
+                              key: const ValueKey(
+                                'composer_capability_button_group',
+                              ),
+                              children: [
+                                _ComposerPillToggle(
+                                  key: const ValueKey('web_search_toggle_pill'),
+                                  icon: LucideIcons.globe,
+                                  label: '联网搜索',
+                                  active: _webSearchOn,
+                                  onTap: () => setState(
+                                    () => _webSearchOn = !_webSearchOn,
+                                  ),
+                                ),
+                                _ThinkingComposerPill(
+                                  level: state.thinkingLevel,
+                                  onSelectLevel: notifier.setThinkingLevel,
+                                ),
+                                _ComposerPillToggle(
+                                  key: const ValueKey('agent_mode_toggle_pill'),
+                                  icon: LucideIcons.terminal,
+                                  label: agentEnabled ? '本地工具' : '仅对话',
+                                  active: agentEnabled,
+                                  tooltip: agentEnabled
+                                      ? '已授予本地文件与终端操作权限（点击切回仅对话，将隐藏并暂存当前工作区）'
+                                      : '当前为纯对话模式（点击开启本地工具，默认使用 $kDefaultWorkspaceDisplayPath）',
+                                  onTap: notifier.toggleActiveThreadAgentMode,
+                                ),
+                                if (agentEnabled)
+                                  _WorkspaceComposerPill(
+                                    workingDirectory:
+                                        state.activeThread.workingDirectory,
+                                    onPickDirectory: _pickWorkspaceDirectory,
+                                    onRevealInFileManager:
+                                        _revealWorkspaceInFileManager,
+                                    onResetToDefault: _resetWorkspaceToDefault,
+                                  ),
+                              ],
+                            ),
                           ),
                         ],
                       ),
@@ -1173,7 +1156,8 @@ class _ComposerSendStopButtonState extends State<_ComposerSendStopButton> {
               curve: DontChatTokens.easeSpring,
               child: AnimatedContainer(
                 duration: normalDuration,
-                curve: DontChatTokens.easeSpring,
+                // 背景、圆角与阴影过渡采用无过冲曲线，避免超调导致阴影或圆角异常
+                curve: DontChatTokens.effectsCurve,
                 width: 34,
                 height: 34,
                 decoration: BoxDecoration(
@@ -1225,13 +1209,115 @@ class _ComposerSendStopButtonState extends State<_ComposerSendStopButton> {
   }
 }
 
+/// M3E Standard Button Group 单个子项的上下文信息，用于驱动按压时的邻居宽度挤压联动。
+class _ComposerButtonGroupItemScope extends InheritedWidget {
+  const _ComposerButtonGroupItemScope({
+    required this.index,
+    required this.itemCount,
+    required this.pressedIndex,
+    required this.onPressedChanged,
+    required super.child,
+  });
+
+  final int index;
+  final int itemCount;
+  final int? pressedIndex;
+  final void Function(int index, bool pressed) onPressedChanged;
+
+  static _ComposerButtonGroupItemScope? maybeOf(BuildContext context) {
+    return context
+        .dependOnInheritedWidgetOfExactType<_ComposerButtonGroupItemScope>();
+  }
+
+  /// 计算 M3E Standard Button Group 的水平内边距增量：
+  /// 按住项横向弹性扩张，紧邻兄弟按钮同步轻微缩窄让位，其余项不变。
+  double horizontalPaddingDelta() {
+    final p = pressedIndex;
+    if (p == null) return 0.0;
+    if (p == index) return 6.0;
+    if ((index - p).abs() == 1) {
+      final isEdgePress = p == 0 || p == itemCount - 1;
+      return isEdgePress ? -3.0 : -2.5;
+    }
+    return 0.0;
+  }
+
+  @override
+  bool updateShouldNotify(_ComposerButtonGroupItemScope oldWidget) {
+    return index != oldWidget.index ||
+        itemCount != oldWidget.itemCount ||
+        pressedIndex != oldWidget.pressedIndex;
+  }
+}
+
+/// M3E Standard Button Group 容器：
+/// 统一紧凑间距排布能力按钮，并在任意项被按住时协调相邻项的弹性挤压与回弹。
+class _ComposerStandardButtonGroup extends StatefulWidget {
+  const _ComposerStandardButtonGroup({
+    super.key,
+    required this.children,
+  });
+
+  final List<Widget> children;
+
+  @override
+  State<_ComposerStandardButtonGroup> createState() =>
+      _ComposerStandardButtonGroupState();
+}
+
+class _ComposerStandardButtonGroupState
+    extends State<_ComposerStandardButtonGroup> {
+  int? _pressedIndex;
+
+  @override
+  void didUpdateWidget(covariant _ComposerStandardButtonGroup oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_pressedIndex != null && _pressedIndex! >= widget.children.length) {
+      _pressedIndex = null;
+    }
+  }
+
+  void _handlePressedChanged(int index, bool pressed) {
+    if (!mounted) return;
+    if (pressed) {
+      if (_pressedIndex != index) {
+        setState(() => _pressedIndex = index);
+      }
+    } else if (_pressedIndex == index) {
+      setState(() => _pressedIndex = null);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final count = widget.children.length;
+    return Wrap(
+      spacing: 5,
+      runSpacing: 6,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        for (var i = 0; i < count; i++)
+          _ComposerButtonGroupItemScope(
+            index: i,
+            itemCount: count,
+            pressedIndex: _pressedIndex,
+            onPressedChanged: _handlePressedChanged,
+            child: widget.children[i],
+          ),
+      ],
+    );
+  }
+}
+
 class _ComposerPillToggle extends StatefulWidget {
   const _ComposerPillToggle({
+    super.key,
     required this.icon,
     required this.label,
     required this.active,
     required this.onTap,
     this.tooltip,
+    this.trailingIcon,
   });
 
   final IconData icon;
@@ -1239,6 +1325,7 @@ class _ComposerPillToggle extends StatefulWidget {
   final bool active;
   final VoidCallback? onTap;
   final String? tooltip;
+  final IconData? trailingIcon;
 
   @override
   State<_ComposerPillToggle> createState() => _ComposerPillToggleState();
@@ -1249,20 +1336,118 @@ class _ComposerPillToggleState extends State<_ComposerPillToggle> {
   bool _pressed = false;
   bool _focused = false;
 
+  void _setPressed(bool pressed, _ComposerButtonGroupItemScope? groupScope) {
+    if (_pressed != pressed) {
+      setState(() => _pressed = pressed);
+    }
+    if (groupScope != null) {
+      groupScope.onPressedChanged(groupScope.index, pressed);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final dc = context.dc;
+    final groupScope = _ComposerButtonGroupItemScope.maybeOf(context);
+    final inGroup = groupScope != null;
     final enabled = widget.onTap != null;
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final fastDuration =
         DontChatTokens.duration(context, DontChatTokens.fastDuration);
+    final springDuration =
+        DontChatTokens.duration(context, DontChatTokens.normalDuration);
     final fgColor = !enabled
         ? dc.textMuted.withValues(alpha: 0.6)
         : (widget.active
             ? dc.accentFg
             : (_hovered ? dc.textPrimary : dc.textSecondary));
 
-    final radius = BorderRadius.circular(
-      _pressed ? DontChatTokens.radiusSm : DontChatTokens.radiusPill,
+    final hasLabel = widget.label.isNotEmpty;
+    final baseHorizontalPadding = hasLabel ? 11.0 : 0.0;
+    final horizontalPadding = inGroup && !reduceMotion
+        ? baseHorizontalPadding + groupScope.horizontalPaddingDelta()
+        : baseHorizontalPadding;
+
+    // M3E Shape Morphing：
+    // - 高度 30px 的按钮静止未选中用半高 15px 呈完整胶囊，避免 999 -> 10 插值突跳
+    // - 选中态形变为圆角矩形（8px），通过轮廓差异一眼区分已开启的能力
+    final double targetRadius;
+    if (widget.active) {
+      targetRadius = _pressed ? DontChatTokens.radiusBadge : DontChatTokens.radiusXs;
+    } else {
+      targetRadius = _pressed ? DontChatTokens.radiusSm : 15.0;
+    }
+    final radius = BorderRadius.circular(targetRadius);
+
+    final contentRow = AnimatedPadding(
+      duration: springDuration,
+      curve: DontChatTokens.easeSpring,
+      padding: EdgeInsets.symmetric(horizontal: horizontalPadding),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Icon(
+            widget.icon,
+            size: 13.5,
+            color: fgColor,
+          ),
+          if (hasLabel) ...[
+            const SizedBox(width: 5),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 168),
+              child: Text(
+                widget.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: widget.active && enabled
+                      ? FontWeight.w600
+                      : FontWeight.w500,
+                  color: fgColor,
+                ),
+              ),
+            ),
+          ],
+          if (widget.trailingIcon != null) ...[
+            const SizedBox(width: 3),
+            Icon(
+              widget.trailingIcon,
+              size: 12.5,
+              color: fgColor,
+            ),
+          ],
+        ],
+      ),
+    );
+
+    // 注意：此处切勿设置 alignment，否则 Container 内部 Align 会在 Wrap 的有界宽度下横向撑满整行
+    final surface = AnimatedContainer(
+      duration: fastDuration,
+      // 圆角与边框过渡采用无过冲平滑曲线，避免弹簧超调算出负圆角闪出直角方框
+      curve: DontChatTokens.effectsCurve,
+      width: hasLabel ? null : 30,
+      height: 30,
+      decoration: BoxDecoration(
+        color: !enabled
+            ? dc.cardBg.withValues(alpha: 0.6)
+            : (widget.active
+                ? (_hovered
+                    ? dc.accent.withValues(alpha: 0.18)
+                    : dc.accentSoft)
+                : (_hovered ? dc.slotBg : dc.cardBg)),
+        borderRadius: radius,
+        border: _focused
+            ? Border.all(color: dc.accent, width: 2)
+            : Border.all(
+                color: widget.active && enabled
+                    ? dc.accent.withValues(alpha: 0.24)
+                    : (enabled && _hovered ? dc.divider : dc.dividerSoft),
+              ),
+      ),
+      child: contentRow,
     );
 
     final pill = Semantics(
@@ -1301,61 +1486,19 @@ class _ComposerPillToggleState extends State<_ComposerPillToggle> {
         },
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTapDown: enabled ? (_) => setState(() => _pressed = true) : null,
-          onTapUp: enabled ? (_) => setState(() => _pressed = false) : null,
-          onTapCancel: enabled ? () => setState(() => _pressed = false) : null,
+          onTapDown: enabled ? (_) => _setPressed(true, groupScope) : null,
+          onTapUp: enabled ? (_) => _setPressed(false, groupScope) : null,
+          onTapCancel: enabled ? () => _setPressed(false, groupScope) : null,
           onTap: widget.onTap,
-          child: AnimatedScale(
-            scale: _pressed ? 0.96 : 1.0,
-            duration: fastDuration,
-            curve: DontChatTokens.easeSpring,
-            child: AnimatedContainer(
-              duration: fastDuration,
-              curve: DontChatTokens.easeSpring,
-              height: 30,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              decoration: BoxDecoration(
-                color: !enabled
-                    ? dc.cardBg.withValues(alpha: 0.6)
-                    : (widget.active
-                        ? (_hovered
-                            ? dc.accent.withValues(alpha: 0.18)
-                            : dc.accentSoft)
-                        : (_hovered ? dc.slotBg : dc.cardBg)),
-                borderRadius: radius,
-                border: _focused
-                    ? Border.all(color: dc.accent, width: 2)
-                    : Border.all(
-                        color: widget.active && enabled
-                            ? dc.dividerSoft.withValues(alpha: 0)
-                            : (enabled && _hovered
-                                ? dc.divider
-                                : dc.dividerSoft),
-                      ),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    widget.icon,
-                    size: 13.5,
-                    color: fgColor,
-                  ),
-                  const SizedBox(width: 5),
-                  Text(
-                    widget.label,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: widget.active && enabled
-                          ? FontWeight.w600
-                          : FontWeight.w500,
-                      color: fgColor,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
+          // 组内按钮已由 M3E 宽度扩张与邻居挤压承载按压触感，不再叠加缩放削弱位移效果
+          child: inGroup
+              ? surface
+              : AnimatedScale(
+                  scale: _pressed ? 0.96 : 1.0,
+                  duration: fastDuration,
+                  curve: DontChatTokens.easeSpring,
+                  child: surface,
+                ),
         ),
       ),
     );
@@ -1367,17 +1510,376 @@ class _ComposerPillToggleState extends State<_ComposerPillToggle> {
   }
 }
 
+/// 工作区胶囊及轻量菜单：仅在开启「本地工具」时展示。
+class _WorkspaceComposerPill extends StatefulWidget {
+  const _WorkspaceComposerPill({
+    required this.workingDirectory,
+    required this.onPickDirectory,
+    required this.onRevealInFileManager,
+    required this.onResetToDefault,
+  });
+
+  final String? workingDirectory;
+  final Future<void> Function() onPickDirectory;
+  final Future<void> Function() onRevealInFileManager;
+  final VoidCallback onResetToDefault;
+
+  @override
+  State<_WorkspaceComposerPill> createState() => _WorkspaceComposerPillState();
+}
+
+class _WorkspaceComposerPillState extends State<_WorkspaceComposerPill>
+    with SingleTickerProviderStateMixin {
+  final _layerLink = LayerLink();
+  final _overlayController = OverlayPortalController();
+  late final AnimationController _menuController;
+  bool _menuOpen = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _menuController = AnimationController(
+      vsync: this,
+      duration: DontChatTokens.normalDuration,
+      reverseDuration: DontChatTokens.fastDuration,
+    )..addStatusListener((status) {
+        if (status == AnimationStatus.dismissed &&
+            !_menuOpen &&
+            _overlayController.isShowing) {
+          _overlayController.hide();
+        }
+      });
+  }
+
+  @override
+  void dispose() {
+    _menuController.dispose();
+    super.dispose();
+  }
+
+  void _toggleMenu() {
+    if (_menuOpen) {
+      _closeMenu();
+    } else {
+      if (!_overlayController.isShowing) {
+        _overlayController.show();
+      }
+      setState(() => _menuOpen = true);
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _menuController.value = 1.0;
+      } else {
+        _menuController.forward();
+      }
+    }
+  }
+
+  void _closeMenu() {
+    if (!_menuOpen && !_overlayController.isShowing) return;
+    setState(() => _menuOpen = false);
+    if (MediaQuery.disableAnimationsOf(context) ||
+        _menuController.isDismissed) {
+      _menuController.value = 0.0;
+      if (_overlayController.isShowing) {
+        _overlayController.hide();
+      }
+    } else {
+      _menuController.reverse();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final customDir = widget.workingDirectory;
+    final hasCustomWorkspace = customDir != null && customDir.trim().isNotEmpty;
+    final label = hasCustomWorkspace ? p.basename(customDir) : '默认工作区';
+    final displayPath = formatWorkspaceDisplayPath(customDir);
+
+    return OverlayPortal(
+      controller: _overlayController,
+      overlayChildBuilder: (overlayContext) {
+        return AnimatedBuilder(
+          animation: _menuController,
+          builder: (context, child) {
+            if (!_menuOpen && _menuController.isDismissed) {
+              return const SizedBox.shrink();
+            }
+            final t = _menuController.value;
+            final motionT = _menuOpen
+                ? DontChatTokens.easeSpring.transform(t)
+                : Curves.easeInCubic.transform(t);
+            final fadeT = Curves.easeOut.transform(t).clamp(0.0, 1.0);
+            return Stack(
+              children: [
+                if (_menuOpen)
+                  Positioned.fill(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onTap: _closeMenu,
+                    ),
+                  ),
+                CompositedTransformFollower(
+                  link: _layerLink,
+                  showWhenUnlinked: false,
+                  targetAnchor: Alignment.topLeft,
+                  followerAnchor: Alignment.bottomLeft,
+                  offset: const Offset(0, -4),
+                  child: IgnorePointer(
+                    ignoring: !_menuOpen,
+                    child: Opacity(
+                      opacity: fadeT,
+                      child: Transform.translate(
+                        offset: Offset(0, 8 * (1 - motionT)),
+                        child: Transform.scale(
+                          scale: 0.96 + 0.04 * motionT,
+                          alignment: Alignment.bottomLeft,
+                          child: child,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+          child: _WorkspaceMenuPopover(
+            hasCustomWorkspace: hasCustomWorkspace,
+            displayPath: displayPath,
+            onClose: _closeMenu,
+            onPickDirectory: () {
+              _closeMenu();
+              widget.onPickDirectory();
+            },
+            onRevealInFileManager: () {
+              _closeMenu();
+              widget.onRevealInFileManager();
+            },
+            onResetToDefault: () {
+              _closeMenu();
+              widget.onResetToDefault();
+            },
+          ),
+        );
+      },
+      child: CompositedTransformTarget(
+        link: _layerLink,
+        child: _ComposerPillToggle(
+          key: const ValueKey('workspace_selector_pill'),
+          icon: LucideIcons.folderOpen,
+          label: label,
+          trailingIcon:
+              _menuOpen ? LucideIcons.chevronUp : LucideIcons.chevronDown,
+          active: hasCustomWorkspace,
+          tooltip: hasCustomWorkspace
+              ? '当前工作区：$displayPath（点击切换目录或恢复默认）'
+              : '默认工作区：$displayPath（点击切换目录或打开）',
+          onTap: _toggleMenu,
+        ),
+      ),
+    );
+  }
+}
+
+class _WorkspaceMenuPopover extends StatelessWidget {
+  const _WorkspaceMenuPopover({
+    required this.hasCustomWorkspace,
+    required this.displayPath,
+    required this.onClose,
+    required this.onPickDirectory,
+    required this.onRevealInFileManager,
+    required this.onResetToDefault,
+  });
+
+  final bool hasCustomWorkspace;
+  final String displayPath;
+  final VoidCallback onClose;
+  final VoidCallback onPickDirectory;
+  final VoidCallback onRevealInFileManager;
+  final VoidCallback onResetToDefault;
+
+  @override
+  Widget build(BuildContext context) {
+    final dc = context.dc;
+    final brightness = Theme.of(context).brightness;
+
+    return Focus(
+      autofocus: true,
+      child: CallbackShortcuts(
+        bindings: <ShortcutActivator, VoidCallback>{
+          const SingleActivator(LogicalKeyboardKey.escape): onClose,
+        },
+        child: Material(
+          color: Colors.transparent,
+          child: Container(
+            width: 268,
+            padding: const EdgeInsets.all(6),
+            decoration: BoxDecoration(
+              color: dc.cardBg,
+              borderRadius: BorderRadius.circular(DontChatTokens.radiusLg),
+              border: Border.all(color: dc.dividerSoft),
+              boxShadow: DontChatTokens.popoverShadow(brightness),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            LucideIcons.folderOpen,
+                            size: 13.5,
+                            color: dc.textMuted,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            hasCustomWorkspace ? '已绑定工作区' : '默认工作区',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: dc.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        displayPath,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          height: 1.35,
+                          color: dc.textMuted,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Container(
+                  height: 1,
+                  margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  color: dc.dividerSoft,
+                ),
+                _WorkspaceActionTile(
+                  key: const ValueKey('workspace_pick_directory_option'),
+                  icon: LucideIcons.folderPlus,
+                  label: hasCustomWorkspace ? '切换工作区目录…' : '选择自定义目录…',
+                  onTap: onPickDirectory,
+                ),
+                _WorkspaceActionTile(
+                  key: const ValueKey('workspace_open_finder_option'),
+                  icon: LucideIcons.externalLink,
+                  label: Platform.isMacOS ? '在访达中打开' : '在文件管理器中打开',
+                  onTap: onRevealInFileManager,
+                ),
+                if (hasCustomWorkspace)
+                  _WorkspaceActionTile(
+                    key: const ValueKey('workspace_reset_default_option'),
+                    icon: LucideIcons.rotateCcw,
+                    label: '恢复默认工作区',
+                    subtitle: kDefaultWorkspaceDisplayPath,
+                    onTap: onResetToDefault,
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _WorkspaceActionTile extends StatefulWidget {
+  const _WorkspaceActionTile({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.subtitle,
+  });
+
+  final IconData icon;
+  final String label;
+  final String? subtitle;
+  final VoidCallback onTap;
+
+  @override
+  State<_WorkspaceActionTile> createState() => _WorkspaceActionTileState();
+}
+
+class _WorkspaceActionTileState extends State<_WorkspaceActionTile> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final dc = context.dc;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration:
+              DontChatTokens.duration(context, DontChatTokens.fastDuration),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          decoration: BoxDecoration(
+            color: _hovered ? dc.slotBg : dc.slotBg.withValues(alpha: 0),
+            borderRadius: BorderRadius.circular(DontChatTokens.radiusSm),
+          ),
+          child: Row(
+            children: [
+              Icon(widget.icon, size: 14, color: dc.textSecondary),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      widget.label,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                        color: dc.textPrimary,
+                      ),
+                    ),
+                    if (widget.subtitle != null) ...[
+                      const SizedBox(height: 1),
+                      Text(
+                        widget.subtitle!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: dc.textMuted,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 深度思考强度选择胶囊及弹出菜单。
 class _ThinkingComposerPill extends StatefulWidget {
   const _ThinkingComposerPill({
     required this.level,
-    required this.lastActiveLevel,
-    required this.onToggle,
     required this.onSelectLevel,
   });
 
   final ThinkingLevel level;
-  final ThinkingLevel lastActiveLevel;
-  final VoidCallback onToggle;
   final ValueChanged<ThinkingLevel> onSelectLevel;
 
   @override
@@ -1512,23 +2014,17 @@ class _ThinkingComposerPillState extends State<_ThinkingComposerPill>
       },
       child: CompositedTransformTarget(
         link: _layerLink,
-        child: M3eSplitButton(
-          leadingIcon: LucideIcons.brain,
-          leadingLabel:
-              active ? '深度思考 · ${widget.level.shortLabel}' : '深度思考',
-          leadingTooltip: active
-              ? '已开启深度思考（${widget.level.label}），点击关闭'
-              : '已关闭深度思考，点击开启（${widget.lastActiveLevel.label}）',
-          leadingKey: const ValueKey('thinking_toggle_button'),
-          onLeadingPressed: () {
-            _closeMenu();
-            widget.onToggle();
-          },
-          trailingTooltip: '选择深度思考强度（当前：${widget.level.label}）',
-          trailingKey: const ValueKey('thinking_level_button'),
-          onTrailingPressed: _toggleMenu,
+        child: _ComposerPillToggle(
+          key: const ValueKey('thinking_level_button'),
+          icon: LucideIcons.brain,
+          label: active ? '深度思考 · ${widget.level.shortLabel}' : '深度思考',
+          trailingIcon:
+              _menuOpen ? LucideIcons.chevronUp : LucideIcons.chevronDown,
           active: active,
-          menuOpen: _menuOpen,
+          tooltip: active
+              ? '深度思考：${widget.level.label}（点击切换强度或关闭）'
+              : '深度思考：已关闭（点击开启并选择强度）',
+          onTap: _toggleMenu,
         ),
       ),
     );
@@ -1827,8 +2323,10 @@ class _HeaderModelTriggerState extends State<_HeaderModelTrigger> {
                   curve: DontChatTokens.easeOut,
                   builder: (context, color, _) {
                     return Container(
-                      height: 32,
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
                       decoration: BoxDecoration(
                         color: color ?? bgColor,
                         borderRadius: BorderRadius.circular(
@@ -1842,35 +2340,49 @@ class _HeaderModelTriggerState extends State<_HeaderModelTrigger> {
               },
               child: Row(
                 mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
                   Flexible(
-                    child: AnimatedDefaultTextStyle(
-                      duration: fastDuration,
-                      curve: DontChatTokens.easeOut,
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                        color: nameColor,
-                      ),
-                      child: Text(
-                        widget.modelName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
+                    // 模型名称与供应商名称上下排布，左侧对齐
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        AnimatedDefaultTextStyle(
+                          duration: fastDuration,
+                          curve: DontChatTokens.easeOut,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            height: 1.2,
+                            fontWeight: FontWeight.w600,
+                            color: nameColor,
+                          ),
+                          child: Text(
+                            widget.modelName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        const SizedBox(height: 1),
+                        AnimatedDefaultTextStyle(
+                          duration: fastDuration,
+                          curve: DontChatTokens.easeOut,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            height: 1.15,
+                            fontWeight: FontWeight.w500,
+                            color: providerColor,
+                          ),
+                          child: Text(
+                            widget.providerName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                  const SizedBox(width: 6),
-                  AnimatedDefaultTextStyle(
-                    duration: fastDuration,
-                    curve: DontChatTokens.easeOut,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w500,
-                      color: providerColor,
-                    ),
-                    child: Text(widget.providerName),
-                  ),
-                  const SizedBox(width: 4),
+                  const SizedBox(width: 8),
                   AnimatedRotation(
                     turns: isOpen ? 0.5 : 0.0,
                     duration: normalDuration,

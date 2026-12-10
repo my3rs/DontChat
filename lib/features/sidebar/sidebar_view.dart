@@ -549,29 +549,12 @@ class _ThreadItemTileState extends State<_ThreadItemTile> {
   bool _hovered = false;
   bool _focused = false;
 
-  String _avatarChar() {
-    final spec = widget.thread.modelSpec ?? '';
-    if (spec.startsWith('anthropic')) return 'C';
-    if (spec.startsWith('google')) return 'G';
-    if (spec.startsWith('openai')) return 'O';
-    if (spec.startsWith('ollama')) return 'L';
-    return 'A';
-  }
-
-  String _formatTime(DateTime dt) {
-    final now = DateTime.now();
-    if (dt.year == now.year && dt.month == now.month && dt.day == now.day) {
-      final hh = dt.hour.toString().padLeft(2, '0');
-      final mm = dt.minute.toString().padLeft(2, '0');
-      return '$hh:$mm';
+  /// 根据会话类型返回对应的轻量线性图标
+  IconData _threadIcon() {
+    if (widget.thread.isBranch) {
+      return LucideIcons.gitBranch;
     }
-    final yesterday = now.subtract(const Duration(days: 1));
-    if (dt.year == yesterday.year &&
-        dt.month == yesterday.month &&
-        dt.day == yesterday.day) {
-      return '昨天';
-    }
-    return '${dt.month.toString().padLeft(2, '0')}/${dt.day.toString().padLeft(2, '0')}';
+    return LucideIcons.messageSquare;
   }
 
   Future<void> _showContextMenu(
@@ -691,6 +674,7 @@ class _ThreadItemTileState extends State<_ThreadItemTile> {
     final overlayBg = widget.selected ? dc.sidebarSelected : dc.sidebarHover;
 
     final tile = Semantics(
+      container: true,
       button: true,
       selected: widget.selected,
       label: widget.thread.title,
@@ -732,9 +716,10 @@ class _ThreadItemTileState extends State<_ThreadItemTile> {
                     context,
                     DontChatTokens.fastDuration,
                   ),
+                  height: 36,
                   padding: widget.collapsed
-                      ? const EdgeInsets.symmetric(vertical: 8)
-                      : const EdgeInsets.fromLTRB(13, 9, 10, 9),
+                      ? EdgeInsets.zero
+                      : const EdgeInsets.fromLTRB(12, 0, 10, 0),
                   decoration: BoxDecoration(
                     color: bg,
                     borderRadius:
@@ -743,86 +728,31 @@ class _ThreadItemTileState extends State<_ThreadItemTile> {
                         ? Border.all(color: dc.accent, width: 2)
                         : null,
                   ),
-                child: widget.collapsed
-                    ? Center(child: _buildAvatar(dc))
-                    : Row(
-                        children: [
-                          _buildAvatar(dc),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    if (widget.thread.favorited) ...[
-                                      Icon(
-                                        LucideIcons.star,
-                                        size: 11,
-                                        color: dc.accentFg,
-                                      ),
-                                      const SizedBox(width: 4),
-                                    ],
-                                    if (widget.thread.isBranch) ...[
-                                      Icon(
-                                        LucideIcons.gitBranch,
-                                        size: 11,
-                                        color: widget.selected
-                                            ? dc.accentFg
-                                            : dc.textMuted,
-                                      ),
-                                      const SizedBox(width: 4),
-                                    ],
-                                    Expanded(
-                                      child: Text(
-                                        widget.thread.title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 13,
-                                          fontWeight: widget.selected
-                                              ? FontWeight.w600
-                                              : FontWeight.w500,
-                                          color: dc.textPrimary,
-                                        ),
-                                      ),
-                                    ),
-                                    const SizedBox(width: 6),
-                                    AnimatedOpacity(
-                                      duration: DontChatTokens.duration(
-                                        context,
-                                        DontChatTokens.fastDuration,
-                                      ),
-                                      opacity: _hovered ? 0 : 1,
-                                      child: Text(
-                                        _formatTime(widget.thread.updatedAt),
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          color: dc.textMuted,
-                                          fontFeatures: const [
-                                            FontFeature.tabularFigures(),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  widget.thread.preview,
+                  child: widget.collapsed
+                      ? Center(child: _buildIcon(dc))
+                      : Row(
+                          children: [
+                            _buildIcon(dc),
+                            const SizedBox(width: 9),
+                            Expanded(
+                              child: ExcludeSemantics(
+                                child: Text(
+                                  widget.thread.title,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
-                                    fontSize: 12,
-                                    color: dc.textSecondary,
+                                    fontSize: 13,
+                                    fontWeight: widget.selected
+                                        ? FontWeight.w600
+                                        : FontWeight.w500,
+                                    color: dc.textPrimary,
                                   ),
                                 ),
-                              ],
+                              ),
                             ),
-                          ),
-                        ],
-                      ),
-              ),
+                          ],
+                        ),
+                ),
               if (!widget.collapsed)
                 Positioned(
                   top: 0,
@@ -891,7 +821,7 @@ class _ThreadItemTileState extends State<_ThreadItemTile> {
                     ),
                   ),
                 ),
-              // Hush signature 3.5px blue left bar on selected item
+              // 选中项左侧 3.5px 蓝色指示条
               AnimatedOpacity(
                 duration: DontChatTokens.duration(
                   context,
@@ -905,7 +835,7 @@ class _ThreadItemTileState extends State<_ThreadItemTile> {
                   ),
                   curve: DontChatTokens.easeSpring,
                   width: 3.5,
-                  height: widget.selected ? 18 : 4,
+                  height: widget.selected ? 16 : 4,
                   decoration: BoxDecoration(
                     color: dc.accent,
                     borderRadius:
@@ -930,23 +860,12 @@ class _ThreadItemTileState extends State<_ThreadItemTile> {
     return tile;
   }
 
-  Widget _buildAvatar(DontChatColors dc) {
-    return Container(
-      width: 30,
-      height: 30,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        color: widget.selected ? dc.cardBg : dc.avatarSlot,
-        borderRadius: BorderRadius.circular(DontChatTokens.radiusSm),
-      ),
-      child: Text(
-        _avatarChar(),
-        style: TextStyle(
-          fontSize: 12,
-          fontWeight: FontWeight.w700,
-          color: widget.selected ? dc.accentFg : dc.textSecondary,
-        ),
-      ),
+  /// 构建单行列表项左侧的轻量线性图标
+  Widget _buildIcon(DontChatColors dc) {
+    return Icon(
+      _threadIcon(),
+      size: 16,
+      color: widget.selected ? dc.accentFg : dc.textSecondary,
     );
   }
 }
@@ -975,11 +894,8 @@ class _SidebarFooterState extends State<_SidebarFooter> {
     final dc = context.dc;
 
     if (widget.collapsed) {
-      return Container(
-        padding: const EdgeInsets.all(8),
-        decoration: BoxDecoration(
-          border: Border(top: BorderSide(color: dc.divider)),
-        ),
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(8, 6, 8, 10),
         child: Center(
           child: M3eIconButton(
             icon: LucideIcons.settings,
@@ -995,11 +911,8 @@ class _SidebarFooterState extends State<_SidebarFooter> {
       );
     }
 
-    return Container(
-      padding: const EdgeInsets.all(8),
-      decoration: BoxDecoration(
-        border: Border(top: BorderSide(color: dc.divider)),
-      ),
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(8, 6, 8, 10),
       child: Semantics(
         button: true,
         selected: widget.isSettingsOpen,

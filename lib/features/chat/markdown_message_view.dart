@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -30,14 +31,16 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/theme/dontchat_colors.dart';
 import '../../core/theme/dontchat_theme.dart';
+import 'grok_streaming_renderer.dart';
+import 'streaming_chunk_buffer.dart';
 
-/// Hush-style Markdown renderer with streaming block freezing:
-/// - Splits long streaming Markdown into settled top-level blocks (respecting
-///   fenced code blocks) so only the active tail block re-parses per frame.
-/// - Temporarily closes unclosed ``` fences during streaming to prevent flicker.
-/// - Custom inline `code` chip (no border, inner padding + subtle outer margin).
-/// - Custom dark code block card matching design/index.html with copy button.
-class MarkdownMessageView extends StatelessWidget {
+/// 支持 Grok 风格流式语义分块动画与块级冻结的 Markdown 渲染视图：
+/// - 历史/静态消息直接零开销渲染，不触发动画；
+/// - 流式输出时通过 [StreamingChunkBuffer] 按语义块节拍平滑释放，杜绝逐字闪烁或整行硬切；
+/// - 新产生的顶级 Markdown 块执行 Grok 风格入场（淡入 + 轻上浮 + 柔焦消散）；
+/// - 活跃纯文本段落内新增语义块执行 Chunk 级柔焦淡入；复杂 Markdown 块执行平滑高度与底部柔边展开；
+/// - 自动临时闭合未闭合的 ``` 代码围栏，并利用 RepaintBoundary 冻结已定型前序块。
+class MarkdownMessageView extends StatefulWidget {
   const MarkdownMessageView({
     super.key,
     required this.data,
@@ -48,34 +51,14 @@ class MarkdownMessageView extends StatelessWidget {
   final bool isStreaming;
 
   @override
-  Widget build(BuildContext context) {
-    final blocks = _splitMarkdownBlocks(data);
-    if (blocks.length <= 1) {
-      final chunk = isStreaming ? _closeOpenFenceIfNeeded(data) : data;
-      return _MarkdownBlockChunk(data: chunk);
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        for (var i = 0; i < blocks.length; i++) ...[
-          if (i > 0) const SizedBox(height: 12),
-          RepaintBoundary(
-            child: _MarkdownBlockChunk(
-              key: ValueKey('md_block_$i'),
-              data: (isStreaming && i == blocks.length - 1)
-                  ? _closeOpenFenceIfNeeded(blocks[i])
-                  : blocks[i],
-            ),
-          ),
-        ],
-      ],
-    );
-  }
+  State<MarkdownMessageView> createState() => _MarkdownMessageViewState();
 
   /// Splits Markdown on blank lines outside of fenced code blocks (``` / ~~~),
   /// while keeping loose lists (e.g. `1. ... \n\n 2. ...`) and consecutive
   /// blockquotes together so list numbering never resets to `1.`.
+  static List<String> splitMarkdownBlocks(String source) =>
+      _splitMarkdownBlocks(source);
+
   static List<String> _splitMarkdownBlocks(String source) {
     final lines = source.split('\n');
     final blocks = <String>[];
@@ -168,8 +151,296 @@ class MarkdownMessageView extends StatelessWidget {
   }
 }
 
+class _GlobalChunkSpan {
+  const _GlobalChunkSpan({
+    required this.startOffset,
+    required this.endOffset,
+    required this.revealedAt,
+  });
+
+  final int startOffset;
+  final int endOffset;
+  final Duration revealedAt;
+}
+
+class _MarkdownMessageViewState extends State<MarkdownMessageView>
+    with SingleTickerProviderStateMixin {
+  static const Duration _revealInterval = Duration(milliseconds: 60);
+  static const Duration _drainInterval = Duration(milliseconds: 28);
+  static const Duration _chunkFadeDuration = Duration(milliseconds: 320);
+
+  late StreamingChunkBuffer _buffer;
+  late final Ticker _ticker;
+  final List<_GlobalChunkSpan> _activeChunks = [];
+
+  Duration _elapsed = Duration.zero;
+  Duration _lastRevealAt = Duration.zero;
+  int _initialBlockCount = 0;
+  bool _hasEverStreamed = false;
+  bool _reduceMotion = false;
+
+  bool get _isAnimatingStream =>
+      !_reduceMotion &&
+      (widget.isStreaming || _buffer.hasPending || _activeChunks.isNotEmpty);
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = createTicker(_onTick);
+    _hasEverStreamed = widget.isStreaming;
+
+    // 刚进入流式且首包较短时，让首块文字也享有 Grok 淡入；
+    // 切换回已在生成中的长消息或历史静态消息时，直接呈现已有内容不重播。
+    final shouldAnimateInitial =
+        widget.isStreaming && widget.data.isNotEmpty && widget.data.length <= 80;
+    if (shouldAnimateInitial) {
+      _buffer = StreamingChunkBuffer(initialText: '');
+      _buffer.updateTarget(widget.data);
+      _initialBlockCount = 0;
+      _revealOneChunk(Duration.zero, drainFast: false);
+      _ensureTickerRunning();
+    } else {
+      _buffer = StreamingChunkBuffer(initialText: widget.data);
+      _initialBlockCount =
+          MarkdownMessageView._splitMarkdownBlocks(widget.data).length;
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final nextReduce = MediaQuery.disableAnimationsOf(context);
+    if (nextReduce != _reduceMotion) {
+      _reduceMotion = nextReduce;
+      if (_reduceMotion) {
+        _buffer.flushAll(_elapsed);
+        _activeChunks.clear();
+        if (_ticker.isActive) _ticker.stop();
+      }
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant MarkdownMessageView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isStreaming) {
+      _hasEverStreamed = true;
+    }
+
+    final targetChanged = widget.data != oldWidget.data;
+    final streamingEnded = oldWidget.isStreaming && !widget.isStreaming;
+
+    if (targetChanged) {
+      final isPrefixGrowth = widget.data.length >= oldWidget.data.length &&
+          widget.data.startsWith(oldWidget.data);
+
+      if (!isPrefixGrowth) {
+        // 内容被重置或替换：安全对齐，避免偏移错位
+        _activeChunks.clear();
+        _buffer.updateTarget(widget.data, revealImmediately: true);
+        _initialBlockCount =
+            MarkdownMessageView._splitMarkdownBlocks(widget.data).length;
+      } else if (_reduceMotion || (!widget.isStreaming && !_hasEverStreamed)) {
+        _activeChunks.clear();
+        _buffer.updateTarget(widget.data, revealImmediately: true);
+        _initialBlockCount =
+            MarkdownMessageView._splitMarkdownBlocks(widget.data).length;
+      } else {
+        _buffer.updateTarget(widget.data);
+        // 若当前没有活跃淡入且到达新文本，立刻释放一块降低首字感知延迟
+        if (_activeChunks.isEmpty && _buffer.hasPending) {
+          _revealOneChunk(_elapsed, drainFast: !widget.isStreaming);
+        }
+        _ensureTickerRunning();
+      }
+    }
+
+    if (streamingEnded && (_buffer.hasPending || _activeChunks.isNotEmpty)) {
+      if (_reduceMotion) {
+        _buffer.flushAll(_elapsed);
+        _activeChunks.clear();
+        if (_ticker.isActive) _ticker.stop();
+      } else {
+        _ensureTickerRunning();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _ticker.dispose();
+    super.dispose();
+  }
+
+  void _ensureTickerRunning() {
+    if (_reduceMotion) return;
+    if (!_ticker.isActive) {
+      _elapsed = Duration.zero;
+      _lastRevealAt = Duration.zero;
+      // 对齐已有 chunk 的时间戳到新 Ticker 零点，防止重新启动时跳变
+      for (var i = 0; i < _activeChunks.length; i++) {
+        final c = _activeChunks[i];
+        _activeChunks[i] = _GlobalChunkSpan(
+          startOffset: c.startOffset,
+          endOffset: c.endOffset,
+          revealedAt: Duration.zero,
+        );
+      }
+      _ticker.start();
+    }
+  }
+
+  void _revealOneChunk(Duration now, {required bool drainFast}) {
+    final prevLen = _buffer.visibleText.length;
+    final chunk = _buffer.revealNext(now, drainFast: drainFast);
+    if (chunk == null) return;
+
+    _lastRevealAt = now;
+    _activeChunks.add(
+      _GlobalChunkSpan(
+        startOffset: prevLen,
+        endOffset: prevLen + chunk.text.length,
+        revealedAt: now,
+      ),
+    );
+  }
+
+  void _onTick(Duration elapsed) {
+    _elapsed = elapsed;
+    var needsRebuild = _activeChunks.isNotEmpty;
+
+    final interval = widget.isStreaming ? _revealInterval : _drainInterval;
+    if (_buffer.hasPending && (elapsed - _lastRevealAt) >= interval) {
+      _revealOneChunk(elapsed, drainFast: !widget.isStreaming);
+      needsRebuild = true;
+    }
+
+    // 清理已经完成淡入的 chunk
+    if (_activeChunks.isNotEmpty) {
+      _activeChunks.removeWhere(
+        (c) => (elapsed - c.revealedAt) >= _chunkFadeDuration,
+      );
+      needsRebuild = true;
+    }
+
+    if (!_buffer.hasPending && _activeChunks.isEmpty) {
+      _ticker.stop();
+    }
+
+    if (needsRebuild && mounted) {
+      setState(() {});
+    }
+  }
+
+  List<ActiveParagraphChunk> _extractTailChunks(
+    String visibleText,
+    String tailBlock,
+  ) {
+    if (_activeChunks.isEmpty || tailBlock.isEmpty) return const [];
+    final trimmedLen = visibleText.trimRight().length;
+    final blockStart = (trimmedLen - tailBlock.length).clamp(0, visibleText.length);
+    final result = <ActiveParagraphChunk>[];
+
+    for (final c in _activeChunks) {
+      if (c.endOffset <= blockStart) continue;
+      final start = (c.startOffset - blockStart).clamp(0, tailBlock.length);
+      final end = (c.endOffset - blockStart).clamp(start, tailBlock.length);
+      if (end > start) {
+        result.add(
+          ActiveParagraphChunk(
+            startOffset: start,
+            endOffset: end,
+            revealedAt: c.revealedAt,
+          ),
+        );
+      }
+    }
+    return result;
+  }
+
+  Widget _buildActiveTailBlock(
+    BuildContext context,
+    String visibleText,
+    String tailBlock,
+  ) {
+    final dc = context.dc;
+    final tailChunks = _extractTailChunks(visibleText, tailBlock);
+
+    if (isPlainStreamingParagraph(tailBlock) && tailChunks.isNotEmpty) {
+      return GrokStreamingParagraph(
+        text: tailBlock,
+        style: _paragraphTextStyle(dc),
+        elapsed: _elapsed,
+        activeChunks: tailChunks,
+        chunkFadeDuration: _chunkFadeDuration,
+      );
+    }
+
+    final rendered = _isAnimatingStream
+        ? MarkdownMessageView._closeOpenFenceIfNeeded(tailBlock)
+        : tailBlock;
+    return GrokActiveMarkdownBlock(
+      contentSignature: tailBlock.length,
+      isStreaming: _isAnimatingStream,
+      child: _MarkdownBlockChunk(data: rendered),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final visibleText = _buffer.visibleText;
+    final blocks = MarkdownMessageView._splitMarkdownBlocks(visibleText);
+    final animating = _isAnimatingStream;
+
+    if (blocks.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    if (blocks.length == 1) {
+      final block = blocks.first;
+      if (!animating) {
+        return _MarkdownBlockChunk(data: block);
+      }
+      return GrokRevealBlock(
+        key: const ValueKey('md_block_0'),
+        animate: _hasEverStreamed && _initialBlockCount == 0,
+        child: _buildActiveTailBlock(context, visibleText, block),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (var i = 0; i < blocks.length; i++) ...[
+          if (i > 0) const SizedBox(height: 12),
+          RepaintBoundary(
+            child: GrokRevealBlock(
+              key: ValueKey('md_block_$i'),
+              animate: _hasEverStreamed && i >= _initialBlockCount,
+              child: (animating && i == blocks.length - 1)
+                  ? _buildActiveTailBlock(context, visibleText, blocks[i])
+                  : _MarkdownBlockChunk(
+                      data: (animating && i == blocks.length - 1)
+                          ? MarkdownMessageView._closeOpenFenceIfNeeded(blocks[i])
+                          : blocks[i],
+                    ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+TextStyle _paragraphTextStyle(DontChatColors dc) => TextStyle(
+      fontSize: 14,
+      color: dc.textPrimary,
+      height: 1.65,
+      leadingDistribution: TextLeadingDistribution.even,
+    );
+
 class _MarkdownBlockChunk extends StatelessWidget {
-  const _MarkdownBlockChunk({super.key, required this.data});
+  const _MarkdownBlockChunk({required this.data});
 
   final String data;
 
@@ -178,7 +449,7 @@ class _MarkdownBlockChunk extends StatelessWidget {
     final dc = context.dc;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final inlineCodeBg = isDark
-        ? Colors.white.withValues(alpha: 0.12)
+        ? Colors.white.withValues(alpha: 0.11)
         : Colors.black.withValues(alpha: 0.065);
 
     return MarkdownBody(
@@ -205,12 +476,7 @@ class _MarkdownBlockChunk extends StatelessWidget {
         pPadding: EdgeInsets.zero,
         listIndent: 20,
         listBulletPadding: const EdgeInsets.only(right: 6),
-        p: TextStyle(
-          fontSize: 14,
-          color: dc.textPrimary,
-          height: 1.65,
-          leadingDistribution: TextLeadingDistribution.even,
-        ),
+        p: _paragraphTextStyle(dc),
         strong: TextStyle(
           fontSize: 14,
           fontWeight: FontWeight.w600,
@@ -311,7 +577,7 @@ class _MarkdownBlockChunk extends StatelessWidget {
   }
 }
 
-/// Hush-style inline `code` builder with clean inner padding and subtle outer margin.
+/// 行内代码圆角胶囊构建器（无边框，带紧凑内边距与左右外边距）
 class _InlineCodeElementBuilder extends MarkdownElementBuilder {
   _InlineCodeElementBuilder({
     required this.backgroundColor,
@@ -337,25 +603,43 @@ class _InlineCodeElementBuilder extends MarkdownElementBuilder {
 
     final baseStyle = (parentStyle ?? const TextStyle()).merge(preferredStyle);
     final parentFontSize = parentStyle?.fontSize ?? 14.0;
-    final parentHeight = parentStyle?.height ?? 1.55;
     final resolvedFontSize = (parentFontSize * 0.90).clamp(11.5, 16.0);
-    final effectiveStyle = baseStyle.copyWith(
+    // 使用紧凑行高避免撑大正文行距，背景改由外层 Container 绘制圆角胶囊
+    final effectiveStyle = TextStyle(
       fontFamily: DontChatTokens.monoFontFallback.first,
       fontFamilyFallback: DontChatTokens.monoFontFallback,
       fontSize: resolvedFontSize,
       fontWeight: parentStyle?.fontWeight ?? baseStyle.fontWeight,
+      fontStyle: parentStyle?.fontStyle ?? baseStyle.fontStyle,
+      decoration: parentStyle?.decoration ?? baseStyle.decoration,
+      decorationColor: parentStyle?.decorationColor ?? baseStyle.decorationColor,
       color: parentStyle?.color ?? fallbackColor,
-      background: Paint()..color = backgroundColor,
-      height: parentHeight,
+      height: 1.3,
       leadingDistribution: TextLeadingDistribution.even,
     );
 
-    // Stay in pure TextSpan without injected Unicode whitespace so SelectionArea
-    // keeps continuous selection and copied code has zero invisible characters.
+    // 通过 Text.rich 包裹 WidgetSpan，使 flutter_markdown_plus 将其合并进同一段落内联排版，
+    // 同时保持 SelectionArea 跨行内代码的连续选区与纯净复制。
     return Text.rich(
       TextSpan(
-        text: text,
-        style: effectiveStyle,
+        children: [
+          WidgetSpan(
+            alignment: PlaceholderAlignment.baseline,
+            baseline: TextBaseline.alphabetic,
+            child: Container(
+              margin: const EdgeInsets.symmetric(horizontal: 2),
+              padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
+              decoration: BoxDecoration(
+                color: backgroundColor,
+                borderRadius: BorderRadius.circular(5),
+              ),
+              child: Text(
+                text,
+                style: effectiveStyle,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

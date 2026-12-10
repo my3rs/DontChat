@@ -269,7 +269,7 @@ void main() {
     });
 
     testWidgets(
-        'ChatSurface branches from a message, displays branch origin bar & split divider, and returns to parent',
+        'ChatSurface branches from a message and displays split divider without origin return bar',
         (WidgetTester tester) async {
       final parent = ConversationThread(
         id: 't_parent',
@@ -299,11 +299,10 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Initially not a branch
-      expect(find.textContaining('分支自'), findsNothing);
+      // 初始状态不是分支会话，不显示分支起点分隔线
       expect(find.text('分支起点 · 以上继承自原对话'), findsNothing);
 
-      // Hover over the first assistant message and click its branch button
+      // 悬停在第一条助手消息上并点击分支按钮
       final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
       await gesture.addPointer(location: Offset.zero);
       addTearDown(gesture.removePointer);
@@ -324,18 +323,11 @@ void main() {
       await tester.tap(branchBtn);
       await tester.pumpAndSettle();
 
-      // Branch UI elements are visible and later messages were excluded
-      expect(find.text('分支自「CRDT 研究」'), findsOneWidget);
-      expect(find.text('返回原对话'), findsOneWidget);
+      // 分支切换后显示分支起点分隔线且不包含后续消息，同时不再显示顶部来源栏和返回原对话按钮
+      expect(find.textContaining('分支自'), findsNothing);
+      expect(find.text('返回原对话'), findsNothing);
       expect(find.text('分支起点 · 以上继承自原对话'), findsOneWidget);
       expect(find.textContaining('Yjs 性能极佳'), findsNothing);
-
-      // Click "返回原对话" to navigate back to parent thread
-      await tester.tap(find.text('返回原对话'));
-      await tester.pumpAndSettle();
-
-      expect(find.text('分支自「CRDT 研究」'), findsNothing);
-      expect(find.textContaining('Yjs 性能极佳'), findsOneWidget);
     });
   });
 }
