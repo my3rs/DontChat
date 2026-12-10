@@ -100,6 +100,12 @@ void main() {
 
     // 注入一个超长模型名，使其胶囊右边界超过聊天区左侧 220px
     final notifier = container.read(appStateProvider.notifier);
+    notifier.addCustomProvider(
+      name: 'Enterprise Gateway Provider',
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: '',
+      apiFormat: ProviderApiFormat.anthropic,
+    );
     final firstProvider = container.read(appStateProvider).providers.first;
     notifier.selectModel(
       ModelInfo(

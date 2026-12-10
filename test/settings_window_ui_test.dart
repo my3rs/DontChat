@@ -86,12 +86,11 @@ void main() {
     expect(appearanceY, lessThan(modelsY));
     expect(modelsY, lessThan(mcpY));
 
-    // 默认处于「模型」页：验证左（导航）、中（供应商面板）、右（模型详情）三列水平并排
+    // 默认处于「模型」页且首次启动无预置供应商：验证左（导航）、中（供应商面板）、右（详情区）三列水平并排
+    expect(container.read(appStateProvider).providers, isEmpty);
     expect(find.text('供应商'), findsOneWidget);
-    expect(find.text('编辑配置'), findsOneWidget);
-    expect(find.text('Nick name'), findsOneWidget);
-    expect(find.text('API Base URL'), findsNothing);
-    expect(find.text('连接诊断'), findsNothing);
+    expect(find.text('暂无供应商'), findsOneWidget);
+    expect(find.text('暂无模型供应商'), findsOneWidget);
 
     final navRect = tester.getRect(find.text('模型').first);
     final providerColFinder = find.byKey(const ValueKey('models_provider_column'));
@@ -107,9 +106,23 @@ void main() {
     expect(providerContainer.decoration, isNull);
     expect(providerContainer.color, isNotNull);
 
-    // 点击「编辑配置」弹出配置弹窗，显示参数并支持保存
+    // 添加一个供应商后，默认隐藏连接配置参数，点击「编辑配置」在弹窗中展示与保存
+    container.read(appStateProvider.notifier).addCustomProvider(
+          name: 'OpenAI',
+          baseUrl: 'https://api.openai.com/v1',
+          apiKey: '',
+        );
+    await tester.pumpAndSettle();
+
+    expect(find.text('编辑配置'), findsOneWidget);
+    expect(find.text('Nick name'), findsOneWidget);
+    expect(find.text('API Base URL'), findsNothing);
+    expect(find.text('连接诊断'), findsNothing);
+
+    // 点击「编辑配置」弹出配置弹窗，显示接口格式、凭证参数并支持保存
     await tester.tap(find.text('编辑配置'));
     await tester.pumpAndSettle();
+    expect(find.text('接口格式'), findsOneWidget);
     expect(find.text('API Key'), findsOneWidget);
     expect(find.text('API Base URL'), findsOneWidget);
     expect(find.text('连接诊断'), findsOneWidget);

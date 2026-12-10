@@ -104,8 +104,15 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Open Settings -> Models tab
-    container.read(appStateProvider.notifier).openSettings(SettingsTab.models);
+    // 首次启动无预置供应商，先通过状态添加一个测试供应商再打开模型页
+    final notifier = container.read(appStateProvider.notifier);
+    notifier.addCustomProvider(
+      name: 'OpenAI',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: '',
+      apiFormat: ProviderApiFormat.openaiCompatible,
+    );
+    notifier.openSettings(SettingsTab.models);
     await tester.pumpAndSettle();
 
     expect(find.text('删除所有'), findsOneWidget);
@@ -237,6 +244,12 @@ void main() {
     await tester.pumpAndSettle();
 
     final notifier = container.read(appStateProvider.notifier);
+    notifier.addCustomProvider(
+      name: 'Anthropic',
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: '',
+      apiFormat: ProviderApiFormat.anthropic,
+    );
     notifier.openSettings(SettingsTab.models);
     await tester.pumpAndSettle();
 
@@ -328,4 +341,173 @@ void main() {
     expect(models.first.name, '主力 Sonnet');
     expect(models.first.supportsThinking, isTrue);
   });
+
+  testWidgets('首次启动无预置供应商，点击添加按钮弹出协议菜单并自动预填对应官方 Base URL',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const DontChatApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. 验证首次启动零预置供应商
+    expect(container.read(appStateProvider).providers, isEmpty);
+    expect(container.read(appStateProvider).selectedProvider, isNull);
+
+    container.read(appStateProvider.notifier).openSettings(SettingsTab.models);
+    await tester.pumpAndSettle();
+
+    expect(find.text('暂无供应商'), findsOneWidget);
+    expect(find.text('暂无模型供应商'), findsOneWidget);
+
+    // 2. 点击空状态引导卡片上的「添加供应商」按钮，直接弹出 3 种协议选择菜单
+    await tester.tap(
+      find.byKey(const ValueKey('empty_state_add_provider_button')),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('OpenAI 兼容'), findsOneWidget);
+    expect(find.text('Anthropic'), findsOneWidget);
+    expect(find.text('Google Gemini'), findsOneWidget);
+
+    // 3. 选择「Anthropic」协议，验证打开的弹窗自动预填 Anthropic 官方 Base URL
+    await tester.tap(
+      find.byKey(const ValueKey('add_provider_format_anthropic')),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('添加 Anthropic 供应商'), findsOneWidget);
+    final anthropicUrlField = tester.widget<TextField>(
+      find.byWidgetPredicate(
+        (w) =>
+            w is TextField &&
+            w.controller?.text == 'https://api.anthropic.com/v1',
+      ),
+    );
+    expect(anthropicUrlField.controller?.text, 'https://api.anthropic.com/v1');
+
+    // 输入名称并提交添加
+    final nameField = find.byWidgetPredicate(
+      (w) => w is TextField && w.decoration?.hintText == '例如：Anthropic / Claude',
+    );
+    await tester.enterText(nameField, '我的 Claude');
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('添加'));
+    await tester.pumpAndSettle();
+
+    final providersAfterFirst = container.read(appStateProvider).providers;
+    expect(providersAfterFirst.length, 1);
+    expect(providersAfterFirst.first.name, '我的 Claude');
+    expect(providersAfterFirst.first.apiFormat, ProviderApiFormat.anthropic);
+    expect(providersAfterFirst.first.baseUrl, 'https://api.anthropic.com/v1');
+    expect(providersAfterFirst.first.apiKeyEnvVar, 'ANTHROPIC_API_KEY');
+
+    // 4. 再点击中列顶部的「+」按钮，选择「Google Gemini」，验证自动预填 Gemini 官方地址
+    await tester.tap(
+      find.byKey(const ValueKey('add_provider_column_button')),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(
+      find.byKey(const ValueKey('add_provider_format_googleGemini')),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('添加 Google Gemini 供应商'), findsOneWidget);
+    expect(
+      find.byWidgetPredicate(
+        (w) =>
+            w is TextField &&
+            w.controller?.text ==
+                'https://generativelanguage.googleapis.com/v1beta',
+      ),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+  });
+
+  test('自定义供应商按所选 ProviderApiFormat 发送对应鉴权头或查询参数', () async {
+    RequestOptions? capturedOptions;
+    final dio = Dio()
+      ..httpClientAdapter = _CapturingHttpAdapter((options) {
+        capturedOptions = options;
+        return {'data': []};
+      });
+    final service = ProviderProbeService(dio: dio);
+
+    // 自定义 ID 选择 Anthropic 格式 -> 使用 x-api-key 头
+    await service.pingProvider(
+      const ProviderConfig(
+        id: 'custom_1001',
+        name: 'Claude Proxy',
+        description: 'Anthropic接口',
+        badgeText: 'C',
+        baseUrl: 'https://claude.proxy.example/v1',
+        apiKeyEnvVar: 'ANTHROPIC_API_KEY',
+        apiFormat: ProviderApiFormat.anthropic,
+        apiKey: 'sk-ant-test',
+        isCustom: true,
+        models: [],
+      ),
+    );
+    expect(capturedOptions?.headers['x-api-key'], 'sk-ant-test');
+    expect(capturedOptions?.headers['anthropic-version'], '2023-06-01');
+    expect(capturedOptions?.headers['Authorization'], isNull);
+
+    // 自定义 ID 选择 Google Gemini 格式 -> 使用 ?key= 查询参数
+    await service.pingProvider(
+      const ProviderConfig(
+        id: 'custom_1002',
+        name: 'Gemini Proxy',
+        description: 'Google Gemini接口',
+        badgeText: 'G',
+        baseUrl: 'https://gemini.proxy.example/v1beta',
+        apiKeyEnvVar: 'GEMINI_API_KEY',
+        apiFormat: ProviderApiFormat.googleGemini,
+        apiKey: 'AIza-test',
+        isCustom: true,
+        models: [],
+      ),
+    );
+    expect(capturedOptions?.queryParameters['key'], 'AIza-test');
+    expect(capturedOptions?.headers['Authorization'], isNull);
+  });
+}
+
+class _CapturingHttpAdapter implements HttpClientAdapter {
+  _CapturingHttpAdapter(this.handler);
+
+  final Map<String, dynamic> Function(RequestOptions options) handler;
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    final payload = handler(options);
+    return ResponseBody.fromString(
+      jsonEncode(payload),
+      200,
+      headers: {
+        Headers.contentTypeHeader: [Headers.jsonContentType],
+      },
+    );
+  }
+
+  @override
+  void close({bool force = false}) {}
 }
