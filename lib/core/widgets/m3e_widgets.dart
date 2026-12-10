@@ -26,41 +26,25 @@ class _M3eGroupItemScope extends InheritedWidget {
       borderRadius != oldWidget.borderRadius;
 }
 
-/// Material 3 Expressive (M3E) Segmented List Group.
+/// Material 3 Expressive (M3E) 表面分组容器。
 ///
-/// Uses tonal surface elevation (`dc.cardBg` over `dc.canvasBg`) without heavy
-/// borders or drop shadows. Items are separated by a narrow [gap] (default
-/// `2.5px`) and automatically receive position-aware corners:
-/// - Single item: all corners [outerRadius] (`18px`)
-/// - First item: top [outerRadius], bottom [innerRadius] (`4px`)
-/// - Middle items: all corners [innerRadius] (`4px`)
-/// - Last item: top [innerRadius], bottom [outerRadius]
+/// 采用整块圆角表面层级（`dc.cardBg` 落在 `dc.canvasBg` 之上）与自然留白排布，
+/// 不使用硬分隔线或窄缝切割，保持界面安静通透。
 class M3eSettingsGroup extends StatelessWidget {
   const M3eSettingsGroup({
     super.key,
     required this.children,
-    this.gap = 2.5,
+    this.itemSpacing = 2,
+    this.padding = const EdgeInsets.symmetric(vertical: 4),
     this.outerRadius = DontChatTokens.radiusLg,
-    this.innerRadius = DontChatTokens.radius2xs,
     this.backgroundColor,
   });
 
   final List<Widget> children;
-  final double gap;
+  final double itemSpacing;
+  final EdgeInsetsGeometry padding;
   final double outerRadius;
-  final double innerRadius;
   final Color? backgroundColor;
-
-  BorderRadius _radiusForIndex(int index, int total) {
-    if (total <= 1) {
-      return BorderRadius.circular(outerRadius);
-    }
-    final isFirst = index == 0;
-    final isLast = index == total - 1;
-    final top = Radius.circular(isFirst ? outerRadius : innerRadius);
-    final bottom = Radius.circular(isLast ? outerRadius : innerRadius);
-    return BorderRadius.vertical(top: top, bottom: bottom);
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -68,34 +52,33 @@ class M3eSettingsGroup extends StatelessWidget {
 
     final dc = context.dc;
     final surfaceColor = backgroundColor ?? dc.cardBg;
-    final count = children.length;
+    final groupRadius = BorderRadius.circular(outerRadius);
+    final itemRadius = BorderRadius.circular(DontChatTokens.radiusMd);
 
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        for (var i = 0; i < count; i++) ...[
-          if (i > 0) SizedBox(height: gap),
-          Builder(
-            builder: (context) {
-              final radius = _radiusForIndex(i, count);
-              return _M3eGroupItemScope(
-                borderRadius: radius,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: surfaceColor,
-                    borderRadius: radius,
-                  ),
-                  child: ClipRRect(
-                    borderRadius: radius,
-                    child: children[i],
-                  ),
-                ),
-              );
-            },
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: surfaceColor,
+        borderRadius: groupRadius,
+      ),
+      child: ClipRRect(
+        borderRadius: groupRadius,
+        child: Padding(
+          padding: padding,
+          child: _M3eGroupItemScope(
+            borderRadius: itemRadius,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (var i = 0; i < children.length; i++) ...[
+                  if (i > 0 && itemSpacing > 0) SizedBox(height: itemSpacing),
+                  children[i],
+                ],
+              ],
+            ),
           ),
-        ],
-      ],
+        ),
+      ),
     );
   }
 }
@@ -215,15 +198,17 @@ class _M3eSettingsItemState extends State<M3eSettingsItem> {
     final fastDuration =
         DontChatTokens.duration(context, DontChatTokens.fastDuration);
 
+    // 未悬停透明底色复用悬停色 RGB（仅 alpha 为 0），避免透明黑插值到浅色时产生深灰闪烁
+    final transparentRest = dc.slotHover.withValues(alpha: 0);
     final Color overlayColor;
     if (!isInteractive) {
-      overlayColor = isStandalone ? dc.cardBg : Colors.transparent;
+      overlayColor = isStandalone ? dc.cardBg : transparentRest;
     } else if (_pressed) {
       overlayColor = dc.slotHover.withValues(alpha: 0.72);
     } else if (_hovered) {
       overlayColor = dc.slotHover.withValues(alpha: 0.42);
     } else {
-      overlayColor = isStandalone ? dc.cardBg : Colors.transparent;
+      overlayColor = isStandalone ? dc.cardBg : transparentRest;
     }
 
     Widget content = AnimatedContainer(
@@ -446,15 +431,16 @@ class _M3eSwitchState extends State<M3eSwitch> {
           decoration: BoxDecoration(
             color: widget.value ? dc.onAccent : dc.textSecondary,
             borderRadius: BorderRadius.circular(DontChatTokens.radiusPill),
-            boxShadow: widget.value
-                ? [
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: 0.14),
-                      blurRadius: 3,
-                      offset: const Offset(0, 1),
-                    ),
-                  ]
-                : null,
+            // 始终保留相同 blurRadius，避免弹簧曲线超调（t > 1）时阴影插值出现负值断言
+            boxShadow: [
+              BoxShadow(
+                color: widget.value
+                    ? Colors.black.withValues(alpha: 0.14)
+                    : Colors.transparent,
+                blurRadius: 3,
+                offset: const Offset(0, 1),
+              ),
+            ],
           ),
           child: widget.value
               ? Center(
@@ -526,6 +512,7 @@ class _M3eSwitchState extends State<M3eSwitch> {
 enum M3eButtonVariant {
   tonal,
   filled,
+  surface,
   outlined,
   danger,
 }
@@ -584,13 +571,25 @@ class _M3ePillButtonState extends State<M3ePillButton> {
           dc.onAccent,
           null,
         ),
+      M3eButtonVariant.surface => (
+          _hovered ? dc.slotHover : dc.slotBg,
+          dc.textPrimary,
+          null,
+        ),
       M3eButtonVariant.outlined => (
-          _hovered ? dc.slotBg : Colors.transparent,
+          // 未悬停底色复用悬停色 RGB（仅 alpha 为 0），避免透明黑插值导致先变深再变浅
+          _hovered ? dc.slotBg : dc.slotBg.withValues(alpha: 0),
           dc.textPrimary,
           Border.all(color: dc.divider, width: 1),
         ),
       M3eButtonVariant.danger => (
-          _hovered ? dc.danger.withValues(alpha: 0.2) : dc.dangerBg,
+          // 悬停底色基于不透明 dangerBg 叠色（保持 alpha=1），避免与半透明色插值时出现中途爆红闪烁
+          _hovered
+              ? Color.alphaBlend(
+                  dc.danger.withValues(alpha: 0.14),
+                  dc.dangerBg,
+                )
+              : dc.dangerBg,
           dc.dangerFg,
           null,
         ),
@@ -606,7 +605,8 @@ class _M3ePillButtonState extends State<M3ePillButton> {
       curve: DontChatTokens.easeSpring,
       child: AnimatedContainer(
         duration: fastDuration,
-        curve: DontChatTokens.easeSpring,
+        // 背景色过渡采用无过冲平滑曲线，避免悬停高亮时出现视觉跳变
+        curve: DontChatTokens.effectsCurve,
         height: height,
         padding: EdgeInsets.symmetric(horizontal: horizontalPadding),
         decoration: BoxDecoration(
@@ -778,13 +778,13 @@ class _M3eIconButtonState extends State<M3eIconButton> {
         DontChatTokens.duration(context, DontChatTokens.fastDuration);
     final effectiveRestRadius = widget.restRadius;
 
+    final hoverBg = widget.hoverBackgroundColor ?? dc.slotBg;
+    // 未悬停透明底色复用悬停色 RGB（仅 alpha 为 0），避免透明黑插值到浅色时产生深灰闪烁
+    final restBg = widget.backgroundColor ?? hoverBg.withValues(alpha: 0);
+
     final (Color bg, Color fg, Border? border) = switch (widget.variant) {
       M3eIconButtonVariant.standard => (
-          widget.selected
-              ? dc.accentSoft
-              : (_hovered
-                  ? (widget.hoverBackgroundColor ?? dc.slotBg)
-                  : (widget.backgroundColor ?? Colors.transparent)),
+          widget.selected ? dc.accentSoft : (_hovered ? hoverBg : restBg),
           widget.color ??
               (widget.selected
                   ? dc.accentFg
@@ -805,9 +805,7 @@ class _M3eIconButtonState extends State<M3eIconButton> {
           null,
         ),
       M3eIconButtonVariant.outlined => (
-          _hovered
-              ? (widget.hoverBackgroundColor ?? dc.slotBg)
-              : (widget.backgroundColor ?? Colors.transparent),
+          _hovered ? hoverBg : restBg,
           widget.color ?? (_hovered ? dc.accentFg : dc.textPrimary),
           Border.all(color: widget.borderColor ?? dc.divider, width: 1),
         ),
@@ -823,7 +821,8 @@ class _M3eIconButtonState extends State<M3eIconButton> {
       curve: DontChatTokens.easeSpring,
       child: AnimatedContainer(
         duration: fastDuration,
-        curve: DontChatTokens.easeSpring,
+        // 背景色过渡采用无过冲平滑曲线，避免悬停高亮时出现视觉跳变
+        curve: DontChatTokens.effectsCurve,
         width: widget.size,
         height: widget.size,
         decoration: BoxDecoration(

@@ -399,7 +399,7 @@ class _SplitResizeHandleState extends State<_SplitResizeHandle> {
             duration:
                 DontChatTokens.duration(context, DontChatTokens.fastDuration),
             width: active ? 2 : 0,
-            color: active ? dc.accent : Colors.transparent,
+            color: active ? dc.accent : dc.accent.withValues(alpha: 0),
           ),
         ),
       ),

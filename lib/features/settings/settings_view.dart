@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -11,98 +12,561 @@ import '../../core/theme/dontchat_colors.dart';
 import '../../core/theme/dontchat_theme.dart';
 import '../../core/widgets/bento_pill_segment_bar.dart';
 import '../../core/widgets/m3e_widgets.dart';
+import '../../core/window/settings_window_service.dart';
 import '../../models/chat_models.dart';
 import '../../state/app_state.dart';
+import 'model_picker_dialog.dart';
 
-class SettingsView extends ConsumerWidget {
-  const SettingsView({super.key});
+/// 方案 2B：M3E 无分隔线左侧导航设置界面，同时适配独立原生窗口与内嵌回退模式。
+class SettingsView extends ConsumerStatefulWidget {
+  const SettingsView({
+    super.key,
+    this.isStandaloneWindow = false,
+  });
+
+  /// 是否渲染在独立的 macOS 原生设置窗口中。
+  final bool isStandaloneWindow;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<SettingsView> createState() => _SettingsViewState();
+}
+
+class _SettingsViewState extends ConsumerState<SettingsView> {
+  int _lastTabIndex = SettingsTab.models.index;
+  int _transitionDirection = 1;
+
+  @override
+  Widget build(BuildContext context) {
     final dc = context.dc;
     final state = ref.watch(appStateProvider);
     final notifier = ref.read(appStateProvider.notifier);
 
-    return Container(
+    final currentTabIndex = state.settingsTab.index;
+    if (currentTabIndex != _lastTabIndex) {
+      _transitionDirection = currentTabIndex > _lastTabIndex ? 1 : -1;
+      _lastTabIndex = currentTabIndex;
+    }
+
+    final switchDuration = DontChatTokens.duration(
+      context,
+      DontChatTokens.effectsDefaultDuration,
+    );
+
+    return ColoredBox(
       color: dc.canvasBg,
-      child: Column(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _buildTopBar(context, state, notifier),
+          _SettingsNavSidebar(
+            selectedTab: state.settingsTab,
+            isStandaloneWindow: widget.isStandaloneWindow,
+            onSelectTab: notifier.setSettingsTab,
+            onBackToChat: notifier.backToChat,
+          ),
           Expanded(
-            child: switch (state.settingsTab) {
-              SettingsTab.models =>
-                _ModelsTab(state: state, notifier: notifier),
-              SettingsTab.general => _CenteredSettingsScroll(
-                  child: _GeneralTab(state: state, notifier: notifier),
-                ),
-              SettingsTab.mcp => _CenteredSettingsScroll(
-                  child: _McpTab(state: state, notifier: notifier),
-                ),
-              SettingsTab.appearance => _CenteredSettingsScroll(
-                  child: _AppearanceTab(state: state, notifier: notifier),
-                ),
-            },
+            child: AnimatedSwitcher(
+              duration: switchDuration,
+              switchInCurve: DontChatTokens.effectsCurve,
+              switchOutCurve: DontChatTokens.effectsCurve,
+              layoutBuilder: (currentChild, previousChildren) {
+                return Stack(
+                  fit: StackFit.expand,
+                  alignment: Alignment.topCenter,
+                  children: [
+                    ...previousChildren,
+                    ?currentChild,
+                  ],
+                );
+              },
+              transitionBuilder: (child, animation) {
+                if (MediaQuery.disableAnimationsOf(context)) {
+                  return child;
+                }
+                final isIncoming = child.key == ValueKey(state.settingsTab);
+                if (!isIncoming) {
+                  return FadeTransition(
+                    opacity: animation,
+                    child: child,
+                  );
+                }
+                return FadeTransition(
+                  opacity: animation,
+                  child: SlideTransition(
+                    position: Tween<Offset>(
+                      begin: Offset(0, 0.022 * _transitionDirection),
+                      end: Offset.zero,
+                    ).animate(animation),
+                    child: child,
+                  ),
+                );
+              },
+              child: state.settingsTab == SettingsTab.models
+                  ? _ModelsTab(
+                      key: const ValueKey(SettingsTab.models),
+                      state: state,
+                      notifier: notifier,
+                      isStandaloneWindow: widget.isStandaloneWindow,
+                    )
+                  : Column(
+                      key: ValueKey(state.settingsTab),
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        SizedBox(
+                          height: widget.isStandaloneWindow ? 28 : 16,
+                          child: _SettingsWindowDragArea(
+                            isStandaloneWindow: widget.isStandaloneWindow,
+                          ),
+                        ),
+                        Expanded(
+                          child: SingleChildScrollView(
+                            padding: const EdgeInsets.fromLTRB(32, 4, 32, 40),
+                            child: Center(
+                              child: ConstrainedBox(
+                                constraints:
+                                    const BoxConstraints(maxWidth: 720),
+                                child: switch (state.settingsTab) {
+                                  SettingsTab.general => _GeneralTab(
+                                      state: state,
+                                      notifier: notifier,
+                                    ),
+                                  SettingsTab.appearance => _AppearanceTab(
+                                      state: state,
+                                      notifier: notifier,
+                                    ),
+                                  SettingsTab.mcp => _McpTab(
+                                      state: state,
+                                      notifier: notifier,
+                                    ),
+                                  SettingsTab.models => const SizedBox.shrink(),
+                                },
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+            ),
           ),
         ],
       ),
     );
   }
+}
 
-  Widget _buildTopBar(
-    BuildContext context,
-    AppState state,
-    AppStateNotifier notifier,
-  ) {
+class _SelectPreviousSettingsTabIntent extends Intent {
+  const _SelectPreviousSettingsTabIntent();
+}
+
+class _SelectNextSettingsTabIntent extends Intent {
+  const _SelectNextSettingsTabIntent();
+}
+
+/// 设置左侧导航栏：纯靠表面底色差（sidebarBg vs canvasBg）分层，不使用右边框竖线；
+/// 采用 M3E 共享纵向滑动胶囊指示器、按压圆角形变与弹性图标微动效。
+class _SettingsNavSidebar extends StatefulWidget {
+  const _SettingsNavSidebar({
+    required this.selectedTab,
+    required this.isStandaloneWindow,
+    required this.onSelectTab,
+    required this.onBackToChat,
+  });
+
+  final SettingsTab selectedTab;
+  final bool isStandaloneWindow;
+  final ValueChanged<SettingsTab> onSelectTab;
+  final VoidCallback onBackToChat;
+
+  @override
+  State<_SettingsNavSidebar> createState() => _SettingsNavSidebarState();
+}
+
+class _SettingsNavSidebarState extends State<_SettingsNavSidebar> {
+  static const double _itemHeight = 40;
+  static const double _itemGap = 4;
+  static const double _restRadius = 20;
+  static const double _pressedRadius = 11;
+
+  static const _navItems = <(SettingsTab, String, IconData)>[
+    (SettingsTab.general, '通用', LucideIcons.slidersHorizontal),
+    (SettingsTab.appearance, '外观', LucideIcons.palette),
+    (SettingsTab.models, '模型', LucideIcons.sparkles),
+    (SettingsTab.mcp, 'MCP', LucideIcons.plug),
+  ];
+
+  late final List<FocusNode> _focusNodes;
+  int? _hoveredIndex;
+  int? _pressedIndex;
+  int? _focusedIndex;
+
+  @override
+  void initState() {
+    super.initState();
+    _focusNodes = List.generate(
+      _navItems.length,
+      (i) => FocusNode(debugLabel: 'SettingsNav[$i]'),
+    );
+  }
+
+  @override
+  void dispose() {
+    for (final node in _focusNodes) {
+      node.dispose();
+    }
+    super.dispose();
+  }
+
+  double _topFor(int index) => index * (_itemHeight + _itemGap);
+
+  void _moveSelection(int currentIndex, int delta) {
+    final nextIndex =
+        (currentIndex + delta + _navItems.length) % _navItems.length;
+    _focusNodes[nextIndex].requestFocus();
+    widget.onSelectTab(_navItems[nextIndex].$1);
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final dc = context.dc;
+    final activeIdx =
+        _navItems.indexWhere((item) => item.$1 == widget.selectedTab);
+    final slideDuration =
+        DontChatTokens.duration(context, DontChatTokens.segmentDuration);
+    final fastDuration =
+        DontChatTokens.duration(context, DontChatTokens.fastDuration);
+    final selectedBg = Color.alphaBlend(dc.accentSoft, dc.sidebarBg);
+    final totalListHeight =
+        _navItems.length * _itemHeight + (_navItems.length - 1) * _itemGap;
+
     return Container(
-      height: DontChatTokens.topBarHeight,
-      padding: const EdgeInsets.symmetric(horizontal: 20),
-      decoration: BoxDecoration(
-        color: dc.canvasBg,
-        border: Border(bottom: BorderSide(color: dc.dividerSoft)),
-      ),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 980),
-          child: Row(
-            children: [
-              M3eIconButton(
-                icon: LucideIcons.chevronLeft,
-                tooltip: '返回对话 (Esc)',
-                size: 32,
-                iconSize: 18,
-                onPressed: notifier.backToChat,
+      width: 188,
+      color: dc.sidebarBg,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (widget.isStandaloneWindow) ...[
+            // 为 macOS 原生红黄绿窗口控制按钮预留顶部拖动空间
+            SizedBox(
+              height: 44,
+              child: _SettingsWindowDragArea(
+                isStandaloneWindow: widget.isStandaloneWindow,
               ),
-              const SizedBox(width: 10),
-              Text(
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 2, 16, 14),
+              child: Text(
                 '设置',
-                style: TextStyle(
-                  fontSize: 17,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: -0.3,
+                style: context.dcText.titleLarge?.copyWith(
+                  fontSize: 18,
                   color: dc.textPrimary,
                 ),
               ),
-              const Expanded(
+            ),
+          ] else
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 14, 14, 14),
+              child: Row(
+                children: [
+                  M3eIconButton(
+                    icon: LucideIcons.chevronLeft,
+                    tooltip: '返回对话 (Esc)',
+                    size: 30,
+                    iconSize: 17,
+                    hoverBackgroundColor: dc.sidebarHover,
+                    onPressed: widget.onBackToChat,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    '设置',
+                    style: context.dcText.titleLarge?.copyWith(
+                      fontSize: 17,
+                      color: dc.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          Expanded(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: FocusTraversalGroup(
                 child: SizedBox(
-                  height: DontChatTokens.topBarHeight,
-                  child: _SettingsWindowDragArea(),
+                  height: totalListHeight,
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      // Layer 1：未选中项的不透明悬停背板（始终保持 alpha=1 零闪烁）
+                      for (var i = 0; i < _navItems.length; i++)
+                        Positioned(
+                          top: _topFor(i),
+                          left: 0,
+                          right: 0,
+                          height: _itemHeight,
+                          child: IgnorePointer(
+                            child: AnimatedScale(
+                              scale: _pressedIndex == i && i != activeIdx
+                                  ? 0.96
+                                  : 1.0,
+                              duration: fastDuration,
+                              curve: DontChatTokens.easeSpring,
+                              child: AnimatedContainer(
+                                key: ValueKey(
+                                  'settings_nav_bg_${_navItems[i].$1.name}',
+                                ),
+                                duration: fastDuration,
+                                curve: DontChatTokens.effectsCurve,
+                                decoration: BoxDecoration(
+                                  color: i != activeIdx && _hoveredIndex == i
+                                      ? dc.sidebarHover
+                                      : dc.sidebarBg,
+                                  borderRadius: BorderRadius.circular(
+                                    _pressedIndex == i
+                                        ? _pressedRadius
+                                        : _restRadius,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+
+                      // Layer 2：M3E 共享纵向滑动激活胶囊（弹簧滑行 + 按压圆角形变）
+                      if (activeIdx >= 0)
+                        AnimatedPositioned(
+                          key: const ValueKey('settings_nav_indicator'),
+                          top: _topFor(activeIdx),
+                          left: 0,
+                          right: 0,
+                          height: _itemHeight,
+                          duration: slideDuration,
+                          curve: DontChatTokens.segmentCurve,
+                          child: IgnorePointer(
+                            child: AnimatedScale(
+                              scale: _pressedIndex == activeIdx ? 0.96 : 1.0,
+                              duration: fastDuration,
+                              curve: DontChatTokens.easeSpring,
+                              child: AnimatedContainer(
+                                key: const ValueKey(
+                                  'settings_nav_indicator_pill',
+                                ),
+                                duration: fastDuration,
+                                curve: DontChatTokens.effectsCurve,
+                                decoration: BoxDecoration(
+                                  color: selectedBg,
+                                  borderRadius: BorderRadius.circular(
+                                    _pressedIndex == activeIdx
+                                        ? _pressedRadius
+                                        : _restRadius,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+
+                      // Layer 3：交互热区、键盘焦点环、弹性图标与平滑文字
+                      for (var i = 0; i < _navItems.length; i++)
+                        Positioned(
+                          top: _topFor(i),
+                          left: 0,
+                          right: 0,
+                          height: _itemHeight,
+                          child: _SettingsNavInteractiveLayer(
+                            focusNode: _focusNodes[i],
+                            label: _navItems[i].$2,
+                            icon: _navItems[i].$3,
+                            selected: i == activeIdx,
+                            pressed: _pressedIndex == i,
+                            focused: _focusedIndex == i,
+                            radius: _pressedIndex == i
+                                ? _pressedRadius
+                                : _restRadius,
+                            fastDuration: fastDuration,
+                            onHoverChanged: (hovered) {
+                              setState(() {
+                                if (hovered) {
+                                  _hoveredIndex = i;
+                                } else if (_hoveredIndex == i) {
+                                  _hoveredIndex = null;
+                                }
+                              });
+                            },
+                            onFocusChanged: (focused) {
+                              setState(() {
+                                if (focused) {
+                                  _focusedIndex = i;
+                                } else if (_focusedIndex == i) {
+                                  _focusedIndex = null;
+                                }
+                              });
+                            },
+                            onPressedChanged: (pressed) {
+                              setState(() {
+                                if (pressed) {
+                                  _pressedIndex = i;
+                                } else if (_pressedIndex == i) {
+                                  _pressedIndex = null;
+                                }
+                              });
+                            },
+                            onTap: () => widget.onSelectTab(_navItems[i].$1),
+                            onSelectPrevious: () => _moveSelection(i, -1),
+                            onSelectNext: () => _moveSelection(i, 1),
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
               ),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 320),
-                child: BentoPillSegmentBar<SettingsTab>(
-                  selected: state.settingsTab,
-                  onChanged: notifier.setSettingsTab,
-                  items: const [
-                    (SettingsTab.general, '通用'),
-                    (SettingsTab.models, '模型'),
-                    (SettingsTab.mcp, 'MCP'),
-                    (SettingsTab.appearance, '外观'),
-                  ],
-                ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SettingsNavInteractiveLayer extends StatelessWidget {
+  const _SettingsNavInteractiveLayer({
+    required this.focusNode,
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.pressed,
+    required this.focused,
+    required this.radius,
+    required this.fastDuration,
+    required this.onHoverChanged,
+    required this.onFocusChanged,
+    required this.onPressedChanged,
+    required this.onTap,
+    required this.onSelectPrevious,
+    required this.onSelectNext,
+  });
+
+  final FocusNode focusNode;
+  final String label;
+  final IconData icon;
+  final bool selected;
+  final bool pressed;
+  final bool focused;
+  final double radius;
+  final Duration fastDuration;
+  final ValueChanged<bool> onHoverChanged;
+  final ValueChanged<bool> onFocusChanged;
+  final ValueChanged<bool> onPressedChanged;
+  final VoidCallback onTap;
+  final VoidCallback onSelectPrevious;
+  final VoidCallback onSelectNext;
+
+  @override
+  Widget build(BuildContext context) {
+    final dc = context.dc;
+    final fg = selected ? dc.accentFg : dc.textPrimary;
+    final iconColor = selected ? dc.accentFg : dc.textSecondary;
+
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: label,
+      onTap: onTap,
+      child: FocusableActionDetector(
+        focusNode: focusNode,
+        mouseCursor: SystemMouseCursors.click,
+        onShowHoverHighlight: onHoverChanged,
+        onFocusChange: onFocusChanged,
+        shortcuts: const <ShortcutActivator, Intent>{
+          SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+          SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+          SingleActivator(LogicalKeyboardKey.arrowUp):
+              _SelectPreviousSettingsTabIntent(),
+          SingleActivator(LogicalKeyboardKey.arrowDown):
+              _SelectNextSettingsTabIntent(),
+        },
+        actions: <Type, Action<Intent>>{
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              onTap();
+              return null;
+            },
+          ),
+          ButtonActivateIntent: CallbackAction<ButtonActivateIntent>(
+            onInvoke: (_) {
+              onTap();
+              return null;
+            },
+          ),
+          _SelectPreviousSettingsTabIntent:
+              CallbackAction<_SelectPreviousSettingsTabIntent>(
+            onInvoke: (_) {
+              onSelectPrevious();
+              return null;
+            },
+          ),
+          _SelectNextSettingsTabIntent:
+              CallbackAction<_SelectNextSettingsTabIntent>(
+            onInvoke: (_) {
+              onSelectNext();
+              return null;
+            },
+          ),
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapDown: (_) => onPressedChanged(true),
+          onTapUp: (_) => onPressedChanged(false),
+          onTapCancel: () => onPressedChanged(false),
+          onTap: onTap,
+          child: AnimatedScale(
+            scale: pressed ? 0.96 : 1.0,
+            duration: fastDuration,
+            curve: DontChatTokens.easeSpring,
+            child: AnimatedContainer(
+              duration: fastDuration,
+              curve: DontChatTokens.effectsCurve,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(radius),
+                border: focused ? Border.all(color: dc.accent, width: 2) : null,
               ),
-            ],
+              child: Row(
+                children: [
+                  AnimatedScale(
+                    scale: selected ? 1.08 : 1.0,
+                    duration: fastDuration,
+                    curve: DontChatTokens.easeSpring,
+                    child: TweenAnimationBuilder<Color?>(
+                      duration: fastDuration,
+                      curve: DontChatTokens.effectsCurve,
+                      tween: ColorTween(end: iconColor),
+                      builder: (context, animatedColor, _) => Icon(
+                        icon,
+                        size: 16,
+                        color: animatedColor ?? iconColor,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: AnimatedDefaultTextStyle(
+                      duration: fastDuration,
+                      curve: DontChatTokens.effectsCurve,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        height: 1.25,
+                        fontWeight:
+                            selected ? FontWeight.w600 : FontWeight.w500,
+                        color: fg,
+                      ),
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
         ),
       ),
@@ -110,29 +574,54 @@ class SettingsView extends ConsumerWidget {
   }
 }
 
-class _CenteredSettingsScroll extends StatelessWidget {
-  const _CenteredSettingsScroll({required this.child});
+class _SettingsPageHeader extends StatelessWidget {
+  const _SettingsPageHeader({
+    required this.title,
+    this.subtitle,
+  });
 
-  final Widget child;
+  final String title;
+  final String? subtitle;
 
   @override
   Widget build(BuildContext context) {
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(24, 24, 24, 40),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 740),
-          child: child,
-        ),
+    final dc = context.dc;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 22),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            title,
+            style: context.dcText.headlineMedium?.copyWith(
+              color: dc.textPrimary,
+            ),
+          ),
+          if (subtitle != null && subtitle!.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Text(
+              subtitle!,
+              style: context.dcText.bodySmall?.copyWith(
+                color: dc.textSecondary,
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }
 }
 
 class _SettingsWindowDragArea extends StatelessWidget {
-  const _SettingsWindowDragArea();
+  const _SettingsWindowDragArea({required this.isStandaloneWindow});
+
+  final bool isStandaloneWindow;
 
   void _startDrag() {
+    if (isStandaloneWindow) {
+      unawaited(SettingsWindowService.instance.startDragging());
+      return;
+    }
     if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
       try {
         WindowManager.instance.getCurrent()?.startDragging();
@@ -141,6 +630,10 @@ class _SettingsWindowDragArea extends StatelessWidget {
   }
 
   void _toggleMaximize() {
+    if (isStandaloneWindow) {
+      unawaited(SettingsWindowService.instance.toggleMaximize());
+      return;
+    }
     if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
       try {
         final window = WindowManager.instance.getCurrent();
@@ -165,7 +658,7 @@ class _SettingsWindowDragArea extends StatelessWidget {
 }
 
 // ============================================================================
-// Tab 1: General (M3E Segmented List Group)
+// Tab 1: 通用设置
 // ============================================================================
 
 class _GeneralTab extends StatelessWidget {
@@ -198,11 +691,16 @@ class _GeneralTab extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        const _SettingsPageHeader(
+          title: '通用',
+          subtitle: '配置会话标题与日常使用偏好',
+        ),
         const M3eSectionHeader(
           title: '对话标题',
           subtitle: '在后台自动为会话提炼简短标题',
         ),
         M3eSettingsGroup(
+          itemSpacing: 4,
           children: [
             M3eSettingsItem(
               title: '自动生成对话标题',
@@ -294,59 +792,50 @@ class _GeneralTab extends StatelessWidget {
 }
 
 // ============================================================================
-// Tab 2: Models (M3E Flat Master-Detail Workspace)
+// Tab 3: 模型设置（左中右三列：中列独立底色供应商栏 + 右列模型聚焦区 + 弹窗编辑配置）
 // ============================================================================
 
 class _ModelsTab extends StatefulWidget {
-  const _ModelsTab({required this.state, required this.notifier});
+  const _ModelsTab({
+    super.key,
+    required this.state,
+    required this.notifier,
+    required this.isStandaloneWindow,
+  });
 
   final AppState state;
   final AppStateNotifier notifier;
+  final bool isStandaloneWindow;
 
   @override
   State<_ModelsTab> createState() => _ModelsTabState();
 }
 
 class _ModelsTabState extends State<_ModelsTab> {
-  late TextEditingController _apiKeyController;
-  late TextEditingController _baseUrlController;
-  String? _boundProviderId;
-  bool _obscureApiKey = true;
 
-  @override
-  void initState() {
-    super.initState();
-    _apiKeyController = TextEditingController();
-    _baseUrlController = TextEditingController();
-    _syncControllers(widget.state.selectedProvider);
-  }
+  Future<void> _fetchAndPickModels(ProviderConfig provider) async {
+    final fetched =
+        await widget.notifier.fetchRemoteProviderModels(provider.id);
+    if (!mounted || fetched == null || fetched.isEmpty) return;
 
-  @override
-  void didUpdateWidget(covariant _ModelsTab oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (_boundProviderId != widget.state.selectedProvider?.id) {
-      _obscureApiKey = true;
-      _syncControllers(widget.state.selectedProvider);
-    }
-  }
+    // 读取异步拉取完成后的最新供应商状态，确保弹窗初始开关状态准确
+    final latestProvider = widget.state.providers
+            .where((p) => p.id == provider.id)
+            .firstOrNull ??
+        provider;
 
-  void _syncControllers(ProviderConfig? provider) {
-    if (provider == null) {
-      _boundProviderId = null;
-      _apiKeyController.clear();
-      _baseUrlController.clear();
-      return;
-    }
-    _boundProviderId = provider.id;
-    _apiKeyController.text = provider.apiKey;
-    _baseUrlController.text = provider.baseUrl;
-  }
+    final selectedIds = await showProviderModelPickerDialog(
+      context: context,
+      provider: latestProvider,
+      fetchedModels: fetched,
+    );
+    if (!mounted || selectedIds == null) return;
 
-  @override
-  void dispose() {
-    _apiKeyController.dispose();
-    _baseUrlController.dispose();
-    super.dispose();
+    widget.notifier.syncFetchedProviderModels(
+      provider.id,
+      fetchedModels: fetched,
+      selectedModelIds: selectedIds,
+    );
   }
 
   Future<void> _confirmClearAllModels(ProviderConfig provider) async {
@@ -387,7 +876,7 @@ class _ModelsTabState extends State<_ModelsTab> {
                     children: [
                       M3ePillButton(
                         label: '取消',
-                        variant: M3eButtonVariant.outlined,
+                        variant: M3eButtonVariant.surface,
                         onPressed: () => Navigator.of(ctx).pop(false),
                       ),
                       const SizedBox(width: 8),
@@ -518,7 +1007,7 @@ class _ModelsTabState extends State<_ModelsTab> {
                         children: [
                           M3ePillButton(
                             label: '取消',
-                            variant: M3eButtonVariant.outlined,
+                            variant: M3eButtonVariant.surface,
                             onPressed: () => Navigator.of(ctx).pop(false),
                           ),
                           const SizedBox(width: 8),
@@ -592,7 +1081,7 @@ class _ModelsTabState extends State<_ModelsTab> {
                     children: [
                       M3ePillButton(
                         label: '取消',
-                        variant: M3eButtonVariant.outlined,
+                        variant: M3eButtonVariant.surface,
                         onPressed: () => Navigator.of(ctx).pop(false),
                       ),
                       const SizedBox(width: 8),
@@ -616,93 +1105,299 @@ class _ModelsTabState extends State<_ModelsTab> {
     }
   }
 
+  /// 弹窗编辑已有供应商的连接配置（API Key、Base URL 与连通性诊断）。
+  Future<void> _showEditProviderConfigDialog(ProviderConfig provider) async {
+    final nameCtrl = TextEditingController(text: provider.name);
+    final keyCtrl = TextEditingController(text: provider.apiKey);
+    final urlCtrl = TextEditingController(text: provider.baseUrl);
+    var obscureKey = true;
+    var isProbing = false;
+    String? probeMessage = provider.latencyMs != null
+        ? '上次检测延迟 ${provider.latencyMs}ms'
+        : null;
+    int? probedLatencyMs;
+
+    final saved = await showDialog<bool>(
+      context: context,
+      barrierColor: context.dc.scrim,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final dc = ctx.dc;
+
+            Future<void> runProbe() async {
+              if (isProbing) return;
+              setDialogState(() {
+                isProbing = true;
+                probeMessage = '正在检测连通性...';
+              });
+              final draft = provider.copyWith(
+                name: provider.isCustom ? nameCtrl.text.trim() : provider.name,
+                apiKey: keyCtrl.text,
+                baseUrl: urlCtrl.text.trim(),
+              );
+              final result = await widget.notifier.probeProviderDraft(draft);
+              if (!ctx.mounted) return;
+              setDialogState(() {
+                isProbing = false;
+                probeMessage = result.message;
+                if (result.ok) {
+                  probedLatencyMs = result.latencyMs;
+                }
+              });
+            }
+
+            return Dialog(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 460),
+                child: Padding(
+                  padding: const EdgeInsets.all(22),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        '编辑「${provider.name}」配置',
+                        style: context.dcText.titleMedium?.copyWith(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: dc.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '环境变量 ${provider.apiKeyEnvVar} · API Key 安全存入系统钥匙串',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: dc.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      if (provider.isCustom) ...[
+                        _dialogField(ctx, '供应商名称', nameCtrl, hint: '例如：DeepSeek'),
+                        const SizedBox(height: 12),
+                      ],
+                      _dialogField(
+                        ctx,
+                        'API Key',
+                        keyCtrl,
+                        hint: '输入 API Key（注入内置 Pi 环境变量）',
+                        obscure: obscureKey,
+                        mono: true,
+                        suffixIcon: _buildApiKeyVisibilityButton(
+                          ctx,
+                          obscure: obscureKey,
+                          onToggle: () => setDialogState(
+                            () => obscureKey = !obscureKey,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      _dialogField(
+                        ctx,
+                        'API Base URL',
+                        urlCtrl,
+                        hint: 'https://api.example.com/v1',
+                        mono: true,
+                      ),
+                      const SizedBox(height: 14),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: dc.canvasBg,
+                          borderRadius:
+                              BorderRadius.circular(DontChatTokens.radiusMd),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '连接诊断',
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: dc.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    probeMessage ?? '使用当前输入参数检测接口连通性',
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: dc.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            M3ePillButton(
+                              label: isProbing ? '检测中' : '检测连通',
+                              variant: M3eButtonVariant.surface,
+                              compact: true,
+                              loading: isProbing,
+                              onPressed: isProbing ? null : runProbe,
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 20),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          M3ePillButton(
+                            label: '取消',
+                            variant: M3eButtonVariant.surface,
+                            onPressed: () => Navigator.of(ctx).pop(false),
+                          ),
+                          const SizedBox(width: 8),
+                          M3ePillButton(
+                            label: '保存',
+                            variant: M3eButtonVariant.filled,
+                            onPressed: () {
+                              if (urlCtrl.text.trim().isEmpty) return;
+                              if (provider.isCustom &&
+                                  nameCtrl.text.trim().isEmpty) {
+                                return;
+                              }
+                              Navigator.of(ctx).pop(true);
+                            },
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+
+    if (saved == true) {
+      widget.notifier.updateProvider(
+        provider.id,
+        name: provider.isCustom ? nameCtrl.text.trim() : null,
+        apiKey: keyCtrl.text,
+        baseUrl: urlCtrl.text.trim(),
+        latencyMs: probedLatencyMs,
+      );
+    }
+
+    nameCtrl.dispose();
+    keyCtrl.dispose();
+    urlCtrl.dispose();
+  }
+
   Future<void> _showAddCustomProviderDialog() async {
     final nameCtrl = TextEditingController();
     final urlCtrl = TextEditingController(text: 'https://api.deepseek.com/v1');
     final keyCtrl = TextEditingController();
     final modelCtrl = TextEditingController(text: 'deepseek-chat');
+    var obscureKey = true;
 
     final confirmed = await showDialog<bool>(
       context: context,
       barrierColor: context.dc.scrim,
       builder: (ctx) {
-        final dc = ctx.dc;
-        return Dialog(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 440),
-            child: Padding(
-              padding: const EdgeInsets.all(22),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    '添加自定义模型提供商',
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                      color: dc.textPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    '支持 DeepSeek、OpenRouter、硅基流动等 OpenAI 兼容接口',
-                    style: TextStyle(fontSize: 12.5, color: dc.textSecondary),
-                  ),
-                  const SizedBox(height: 16),
-                  _dialogField(ctx, '名称', nameCtrl, hint: '例如：DeepSeek'),
-                  const SizedBox(height: 10),
-                  _dialogField(
-                    ctx,
-                    'API Base URL',
-                    urlCtrl,
-                    hint: 'https://api.deepseek.com/v1',
-                    mono: true,
-                  ),
-                  const SizedBox(height: 10),
-                  _dialogField(
-                    ctx,
-                    'API Key（可选）',
-                    keyCtrl,
-                    hint: 'sk-...',
-                    obscure: true,
-                    mono: true,
-                  ),
-                  const SizedBox(height: 10),
-                  _dialogField(
-                    ctx,
-                    '默认模型 ID',
-                    modelCtrl,
-                    hint: '例如：deepseek-chat',
-                    mono: true,
-                  ),
-                  const SizedBox(height: 20),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final dc = ctx.dc;
+            return Dialog(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 440),
+                child: Padding(
+                  padding: const EdgeInsets.all(22),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      M3ePillButton(
-                        label: '取消',
-                        variant: M3eButtonVariant.outlined,
-                        onPressed: () => Navigator.of(ctx).pop(false),
+                      Text(
+                        '添加自定义模型提供商',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: dc.textPrimary,
+                        ),
                       ),
-                      const SizedBox(width: 8),
-                      M3ePillButton(
-                        label: '添加',
-                        variant: M3eButtonVariant.filled,
-                        onPressed: () {
-                          if (nameCtrl.text.trim().isEmpty ||
-                              urlCtrl.text.trim().isEmpty) {
-                            return;
-                          }
-                          Navigator.of(ctx).pop(true);
-                        },
+                      const SizedBox(height: 4),
+                      Text(
+                        '支持 DeepSeek、OpenRouter、硅基流动等 OpenAI 兼容接口',
+                        style: TextStyle(fontSize: 12.5, color: dc.textSecondary),
+                      ),
+                      const SizedBox(height: 16),
+                      _dialogField(ctx, '名称', nameCtrl, hint: '例如：DeepSeek'),
+                      const SizedBox(height: 10),
+                      _dialogField(
+                        ctx,
+                        'API Base URL',
+                        urlCtrl,
+                        hint: 'https://api.deepseek.com/v1',
+                        mono: true,
+                      ),
+                      const SizedBox(height: 10),
+                      _dialogField(
+                        ctx,
+                        'API Key（可选）',
+                        keyCtrl,
+                        hint: 'sk-...',
+                        obscure: obscureKey,
+                        mono: true,
+                        suffixIcon: _buildApiKeyVisibilityButton(
+                          ctx,
+                          obscure: obscureKey,
+                          onToggle: () => setDialogState(
+                            () => obscureKey = !obscureKey,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      _dialogField(
+                        ctx,
+                        '默认模型 ID',
+                        modelCtrl,
+                        hint: '例如：deepseek-chat',
+                        mono: true,
+                      ),
+                      const SizedBox(height: 20),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          M3ePillButton(
+                            label: '取消',
+                            variant: M3eButtonVariant.surface,
+                            onPressed: () => Navigator.of(ctx).pop(false),
+                          ),
+                          const SizedBox(width: 8),
+                          M3ePillButton(
+                            label: '添加',
+                            variant: M3eButtonVariant.filled,
+                            onPressed: () {
+                              if (nameCtrl.text.trim().isEmpty ||
+                                  urlCtrl.text.trim().isEmpty) {
+                                return;
+                              }
+                              Navigator.of(ctx).pop(true);
+                            },
+                          ),
+                        ],
                       ),
                     ],
                   ),
-                ],
+                ),
               ),
-            ),
-          ),
+            );
+          },
         );
       },
     );
@@ -722,6 +1417,35 @@ class _ModelsTabState extends State<_ModelsTab> {
     modelCtrl.dispose();
   }
 
+  Widget _buildApiKeyVisibilityButton(
+    BuildContext context, {
+    required bool obscure,
+    required VoidCallback onToggle,
+  }) {
+    final dc = context.dc;
+    return Semantics(
+      button: true,
+      label: obscure ? '显示 API Key' : '隐藏 API Key',
+      child: Tooltip(
+        message: obscure ? '显示密钥' : '隐藏密钥',
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            onTap: onToggle,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: Icon(
+                obscure ? LucideIcons.eye : LucideIcons.eyeOff,
+                size: 15,
+                color: dc.textSecondary,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _dialogField(
     BuildContext context,
     String label,
@@ -729,6 +1453,7 @@ class _ModelsTabState extends State<_ModelsTab> {
     String? hint,
     bool obscure = false,
     bool mono = false,
+    Widget? suffixIcon,
   }) {
     final dc = context.dc;
     return Column(
@@ -748,72 +1473,166 @@ class _ModelsTabState extends State<_ModelsTab> {
           obscureText: obscure,
           mono: mono,
           hintText: hint,
+          suffixIcon: suffixIcon,
           onChanged: (_) {},
         ),
       ],
     );
   }
 
+  /// 中列：以通高独立底色区分整列供应商列表（无圆角外壳、无竖线）。
+  Widget _buildProviderColumn(
+    BuildContext context,
+    ProviderConfig? selected, {
+    double width = 224,
+  }) {
+    final dc = context.dc;
+    // 取左侧导航栏 sidebarBg 与右侧画布 canvasBg 的中间表面色，形成平滑的三阶色层
+    final columnBg = Color.lerp(dc.sidebarBg, dc.canvasBg, 0.5)!;
+
+    return Container(
+      key: const ValueKey('models_provider_column'),
+      width: width,
+      color: columnBg,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(
+            height: widget.isStandaloneWindow ? 28 : 14,
+            child: _SettingsWindowDragArea(
+              isStandaloneWindow: widget.isStandaloneWindow,
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 10, 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '供应商',
+                    style: context.dcText.titleSmall?.copyWith(
+                      fontSize: 13.5,
+                      color: dc.textPrimary,
+                    ),
+                  ),
+                ),
+                M3eIconButton(
+                  icon: LucideIcons.plus,
+                  tooltip: '添加自定义提供商',
+                  size: 28,
+                  iconSize: 15,
+                  variant: M3eIconButtonVariant.tonal,
+                  onPressed: _showAddCustomProviderDialog,
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: widget.state.providers.isEmpty
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Text(
+                        '暂无供应商',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: dc.textMuted,
+                        ),
+                      ),
+                    ),
+                  )
+                : ListView.builder(
+                    padding: const EdgeInsets.fromLTRB(8, 0, 8, 16),
+                    itemCount: widget.state.providers.length,
+                    itemBuilder: (context, index) {
+                      final p = widget.state.providers[index];
+                      return _ProviderListTile(
+                        provider: p,
+                        selected: p.id == selected?.id,
+                        surfaceBg: columnBg,
+                        onTap: () => widget.notifier.selectProvider(p.id),
+                        onEditConfig: () => _showEditProviderConfigDialog(p),
+                        onDelete: () => _confirmDeleteProvider(p),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 右列：默认不展示 API Key / Base URL 配置参数，完全聚焦当前供应商与可用模型列表。
   Widget _buildDetailContent(BuildContext context, ProviderConfig? provider) {
     final dc = context.dc;
     if (provider == null) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 64),
-        child: Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  color: dc.cardBg,
-                  borderRadius: BorderRadius.circular(DontChatTokens.radiusMd),
+      return M3eSettingsGroup(
+        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 44),
+        children: [
+          Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 48,
+                  height: 48,
+                  decoration: BoxDecoration(
+                    color: dc.slotBg,
+                    borderRadius:
+                        BorderRadius.circular(DontChatTokens.radiusMd),
+                  ),
+                  child: Icon(
+                    LucideIcons.server,
+                    size: 22,
+                    color: dc.textMuted,
+                  ),
                 ),
-                child: Icon(LucideIcons.server, size: 22, color: dc.textMuted),
-              ),
-              const SizedBox(height: 14),
-              Text(
-                '暂无模型提供商',
-                style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700,
-                  color: dc.textPrimary,
+                const SizedBox(height: 14),
+                Text(
+                  '暂无模型提供商',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                    color: dc.textPrimary,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                '添加一个 OpenAI 兼容或自定义模型接口以开始对话',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 12.5, color: dc.textSecondary),
-              ),
-              const SizedBox(height: 18),
-              M3ePillButton(
-                label: '添加自定义提供商',
-                icon: LucideIcons.plus,
-                variant: M3eButtonVariant.filled,
-                onPressed: _showAddCustomProviderDialog,
-              ),
-            ],
+                const SizedBox(height: 6),
+                Text(
+                  '添加一个 OpenAI 兼容或自定义模型接口以开始对话',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 12.5, color: dc.textSecondary),
+                ),
+                const SizedBox(height: 18),
+                M3ePillButton(
+                  label: '添加自定义提供商',
+                  icon: LucideIcons.plus,
+                  variant: M3eButtonVariant.filled,
+                  onPressed: _showAddCustomProviderDialog,
+                ),
+              ],
+            ),
           ),
-        ),
+        ],
       );
     }
 
     final enabledCount = provider.models.where((m) => m.enabled).length;
-    final isProbing = widget.state.probingProviderId == provider.id;
     final isRefreshing = widget.state.refreshingModelsProviderId == provider.id;
+    final metaLine = [
+      provider.description,
+      if (provider.latencyMs != null) '延迟 ${provider.latencyMs}ms',
+    ].where((s) => s.isNotEmpty).join(' · ');
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Cardless Hero Header directly on canvasBg
+        // 无框 Hero Header：展示供应商概览，通过「编辑配置」弹窗按需调整凭证参数
         Row(
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
             Container(
-              width: 38,
-              height: 38,
+              width: 40,
+              height: 40,
               alignment: Alignment.center,
               decoration: BoxDecoration(
                 color: dc.accent,
@@ -822,7 +1641,7 @@ class _ModelsTabState extends State<_ModelsTab> {
               child: Text(
                 provider.badgeText,
                 style: TextStyle(
-                  fontSize: 14,
+                  fontSize: 15,
                   fontWeight: FontWeight.w700,
                   color: dc.onAccent,
                 ),
@@ -837,36 +1656,45 @@ class _ModelsTabState extends State<_ModelsTab> {
                     provider.name,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: context.dcText.headlineMedium?.copyWith(
-                      fontSize: 20,
-                      height: 1.25,
+                    style: context.dcText.titleLarge?.copyWith(
+                      fontSize: 19,
                       color: dc.textPrimary,
                     ),
                   ),
-                  const SizedBox(height: 2),
-                  Text(
-                    provider.description,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      color: dc.textSecondary,
+                  if (metaLine.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      metaLine,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: dc.textSecondary,
+                      ),
                     ),
-                  ),
+                  ],
                 ],
               ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 10),
+            M3ePillButton(
+              label: '编辑配置',
+              icon: LucideIcons.slidersHorizontal,
+              variant: M3eButtonVariant.surface,
+              compact: true,
+              onPressed: () => _showEditProviderConfigDialog(provider),
+            ),
+            const SizedBox(width: 6),
             M3eIconButton(
               icon: LucideIcons.trash2,
               tooltip: '删除提供商',
-              size: 32,
-              iconSize: 16,
+              size: 30,
+              iconSize: 15,
               color: dc.dangerFg,
               hoverBackgroundColor: dc.dangerBg,
               onPressed: () => _confirmDeleteProvider(provider),
             ),
-            const SizedBox(width: 4),
+            const SizedBox(width: 6),
             M3eSwitch(
               value: provider.enabled,
               label: '启用 ${provider.name}',
@@ -875,106 +1703,9 @@ class _ModelsTabState extends State<_ModelsTab> {
             ),
           ],
         ),
-        const SizedBox(height: 22),
+        const SizedBox(height: 24),
 
-        // Group 1: Connection Configuration
-        M3eSectionHeader(
-          title: '连接配置',
-          trailing: provider.latencyMs != null
-              ? Text(
-                  '延迟 ${provider.latencyMs}ms',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: dc.textMuted,
-                    fontFeatures: DontChatTokens.tabularFeatures,
-                  ),
-                )
-              : null,
-        ),
-        M3eSettingsGroup(
-          children: [
-            M3eSettingsItem(
-              title: 'API Key',
-              subtitle: '环境变量 ${provider.apiKeyEnvVar} · 安全存入系统钥匙串',
-              bottom: _M3eFilledField(
-                controller: _apiKeyController,
-                obscureText: _obscureApiKey,
-                mono: true,
-                hintText: '输入 API Key（注入内置 Pi 环境变量）',
-                onChanged: (v) =>
-                    widget.notifier.updateProvider(provider.id, apiKey: v),
-                suffixIcon: Semantics(
-                  button: true,
-                  label: _obscureApiKey ? '显示 API Key' : '隐藏 API Key',
-                  child: Tooltip(
-                    message: _obscureApiKey ? '显示密钥' : '隐藏密钥',
-                    child: MouseRegion(
-                      cursor: SystemMouseCursors.click,
-                      child: GestureDetector(
-                        onTap: () =>
-                            setState(() => _obscureApiKey = !_obscureApiKey),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 10),
-                          child: Icon(
-                            _obscureApiKey
-                                ? LucideIcons.eye
-                                : LucideIcons.eyeOff,
-                            size: 15,
-                            color: dc.textSecondary,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            M3eSettingsItem(
-              title: 'API Base URL',
-              bottom: _M3eFilledField(
-                controller: _baseUrlController,
-                mono: true,
-                hintText: 'https://api.example.com/v1',
-                onChanged: (v) =>
-                    widget.notifier.updateProvider(provider.id, baseUrl: v),
-              ),
-            ),
-            M3eSettingsItem(
-              title: '连接诊断与模型同步',
-              subtitle: widget.state.probeStatusMessage ??
-                  '检测当前接口连通性或从远端同步可用模型列表',
-              trailing: Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  M3ePillButton(
-                    label: isProbing ? '检测中' : '检测连通',
-                    variant: M3eButtonVariant.outlined,
-                    compact: true,
-                    loading: isProbing,
-                    onPressed: isProbing
-                        ? null
-                        : () => widget.notifier
-                            .testProviderConnection(provider.id),
-                  ),
-                  M3ePillButton(
-                    label: isRefreshing ? '刷新中' : '刷新列表',
-                    variant: M3eButtonVariant.tonal,
-                    compact: true,
-                    loading: isRefreshing,
-                    onPressed: isRefreshing
-                        ? null
-                        : () =>
-                            widget.notifier.refreshProviderModels(provider.id),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 22),
-
-        // Group 2: Available Models (M3E Segmented Inline Table)
+        // 可用模型管理区（整块 M3E 卡片，无分隔线）
         M3eSectionHeader(
           title: '可用模型 ($enabledCount / ${provider.models.length} 已启用)',
           trailing: Wrap(
@@ -983,12 +1714,12 @@ class _ModelsTabState extends State<_ModelsTab> {
             children: [
               M3ePillButton(
                 label: isRefreshing ? '获取中' : '获取模型列表',
-                variant: M3eButtonVariant.outlined,
+                variant: M3eButtonVariant.surface,
                 compact: true,
                 loading: isRefreshing,
                 onPressed: isRefreshing
                     ? null
-                    : () => widget.notifier.refreshProviderModels(provider.id),
+                    : () => _fetchAndPickModels(provider),
               ),
               M3ePillButton(
                 label: '新建',
@@ -1009,10 +1740,11 @@ class _ModelsTabState extends State<_ModelsTab> {
           ),
         ),
         M3eSettingsGroup(
+          itemSpacing: 0,
+          padding: const EdgeInsets.symmetric(vertical: 8),
           children: [
-            // Compact column header row
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
               child: Row(
                 children: [
                   Expanded(
@@ -1099,113 +1831,82 @@ class _ModelsTabState extends State<_ModelsTab> {
 
   @override
   Widget build(BuildContext context) {
-    final dc = context.dc;
     final provider = widget.state.selectedProvider;
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final isNarrow = constraints.maxWidth < 680;
-        if (isNarrow) {
+        // 仅在极端窄屏（< 480px）时兜底为上下布局；正常桌面窗口始终保持左中右三列
+        final isCompact = constraints.maxWidth < 480;
+        if (isCompact) {
           return SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 36),
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 36),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                SizedBox(
-                  height: 36,
-                  child: ListView(
-                    scrollDirection: Axis.horizontal,
-                    children: [
-                      for (final p in widget.state.providers) ...[
-                        _ProviderCompactChip(
+                if (widget.state.providers.isNotEmpty) ...[
+                  SizedBox(
+                    height: 36,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: widget.state.providers.length + 1,
+                      separatorBuilder: (_, _) => const SizedBox(width: 8),
+                      itemBuilder: (context, index) {
+                        if (index == widget.state.providers.length) {
+                          return M3ePillButton(
+                            label: '添加',
+                            icon: LucideIcons.plus,
+                            variant: M3eButtonVariant.tonal,
+                            compact: true,
+                            onPressed: _showAddCustomProviderDialog,
+                          );
+                        }
+                        final p = widget.state.providers[index];
+                        return _ProviderCompactChip(
                           provider: p,
                           selected: p.id == provider?.id,
                           onTap: () => widget.notifier.selectProvider(p.id),
-                          onDelete: () => _confirmDeleteProvider(p),
-                        ),
-                        const SizedBox(width: 8),
-                      ],
-                      M3ePillButton(
-                        label: '自定义',
-                        icon: LucideIcons.plus,
-                        variant: M3eButtonVariant.tonal,
-                        compact: true,
-                        onPressed: _showAddCustomProviderDialog,
-                      ),
-                    ],
+                        );
+                      },
+                    ),
                   ),
-                ),
-                const SizedBox(height: 20),
+                  const SizedBox(height: 18),
+                ],
                 _buildDetailContent(context, provider),
               ],
             ),
           );
         }
 
-        // Wide Flat Master-Detail
+        // 标准左中右三列（左：导航栏，中：独立底色通高供应商栏，右：模型详情区）
+        final providerWidth = constraints.maxWidth < 720 ? 196.0 : 224.0;
         return Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            SizedBox(
-              width: 224,
+            _buildProviderColumn(context, provider, width: providerWidth),
+            Expanded(
+              key: const ValueKey('models_detail_column'),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const M3eSectionHeader(
-                    title: '模型提供商',
-                    padding: EdgeInsets.fromLTRB(16, 18, 14, 8),
+                  SizedBox(
+                    height: widget.isStandaloneWindow ? 28 : 14,
+                    child: _SettingsWindowDragArea(
+                      isStandaloneWindow: widget.isStandaloneWindow,
+                    ),
                   ),
                   Expanded(
-                    child: widget.state.providers.isEmpty
-                        ? Center(
-                            child: Text(
-                              '暂无提供商',
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                color: dc.textMuted,
-                              ),
-                            ),
-                          )
-                        : ListView(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 2,
-                            ),
-                            children: [
-                              for (final p in widget.state.providers)
-                                _ProviderRailTile(
-                                  provider: p,
-                                  selected: p.id == provider?.id,
-                                  onTap: () =>
-                                      widget.notifier.selectProvider(p.id),
-                                  onDelete: () => _confirmDeleteProvider(p),
-                                ),
-                            ],
-                          ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 16),
-                    child: M3ePillButton(
-                      label: '添加自定义',
-                      icon: LucideIcons.plus,
-                      variant: M3eButtonVariant.tonal,
-                      compact: true,
-                      onPressed: _showAddCustomProviderDialog,
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.fromLTRB(28, 4, 28, 40),
+                      child: Align(
+                        alignment: Alignment.topLeft,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 760),
+                          child: _buildDetailContent(context, provider),
+                        ),
+                      ),
                     ),
                   ),
                 ],
-              ),
-            ),
-            VerticalDivider(width: 1, thickness: 1, color: dc.divider),
-            Expanded(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(28, 22, 28, 40),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 680),
-                    child: _buildDetailContent(context, provider),
-                  ),
-                ),
               ),
             ),
           ],
@@ -1277,7 +1978,7 @@ class _ProviderModelInlineRowState extends State<_ProviderModelInlineRow> {
   Widget build(BuildContext context) {
     final dc = context.dc;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
       child: Row(
         children: [
           Expanded(
@@ -1339,25 +2040,33 @@ class _ProviderModelInlineRowState extends State<_ProviderModelInlineRow> {
   }
 }
 
-class _ProviderRailTile extends StatefulWidget {
-  const _ProviderRailTile({
+enum _ProviderTileMenuAction { editConfig, delete }
+
+/// 中列供应商列表项：使用全不透明表面色平滑过渡（零闪烁），支持右键编辑配置与删除。
+class _ProviderListTile extends StatefulWidget {
+  const _ProviderListTile({
     required this.provider,
     required this.selected,
+    required this.surfaceBg,
     required this.onTap,
+    required this.onEditConfig,
     required this.onDelete,
   });
 
   final ProviderConfig provider;
   final bool selected;
+  final Color surfaceBg;
   final VoidCallback onTap;
+  final VoidCallback onEditConfig;
   final VoidCallback onDelete;
 
   @override
-  State<_ProviderRailTile> createState() => _ProviderRailTileState();
+  State<_ProviderListTile> createState() => _ProviderListTileState();
 }
 
-class _ProviderRailTileState extends State<_ProviderRailTile> {
+class _ProviderListTileState extends State<_ProviderListTile> {
   bool _hovered = false;
+  bool _pressed = false;
   bool _focused = false;
 
   Future<void> _showContextMenu(
@@ -1369,20 +2078,37 @@ class _ProviderRailTileState extends State<_ProviderRailTile> {
         Overlay.of(context).context.findRenderObject() as RenderBox?;
     if (overlay == null) return;
 
-    final deleteSelected = await showMenu<bool>(
+    final action = await showMenu<_ProviderTileMenuAction>(
       context: context,
       color: dc.cardBg,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(DontChatTokens.radiusMd),
-        side: BorderSide(color: dc.divider),
       ),
       position: RelativeRect.fromRect(
         Rect.fromLTWH(globalPosition.dx, globalPosition.dy, 1, 1),
         Offset.zero & overlay.size,
       ),
       items: [
-        PopupMenuItem<bool>(
-          value: true,
+        PopupMenuItem<_ProviderTileMenuAction>(
+          value: _ProviderTileMenuAction.editConfig,
+          height: 36,
+          child: Row(
+            children: [
+              Icon(
+                LucideIcons.slidersHorizontal,
+                size: 14,
+                color: dc.textSecondary,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '编辑配置',
+                style: TextStyle(fontSize: 13, color: dc.textPrimary),
+              ),
+            ],
+          ),
+        ),
+        PopupMenuItem<_ProviderTileMenuAction>(
+          value: _ProviderTileMenuAction.delete,
           height: 36,
           child: Row(
             children: [
@@ -1398,133 +2124,165 @@ class _ProviderRailTileState extends State<_ProviderRailTile> {
       ],
     );
 
-    if (deleteSelected == true && mounted) {
-      widget.onDelete();
+    if (!mounted) return;
+    switch (action) {
+      case _ProviderTileMenuAction.editConfig:
+        widget.onEditConfig();
+      case _ProviderTileMenuAction.delete:
+        widget.onDelete();
+      case null:
+        break;
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final dc = context.dc;
+    final fastDuration =
+        DontChatTokens.duration(context, DontChatTokens.fastDuration);
+    final selectedBg = Color.alphaBlend(dc.accentSoft, widget.surfaceBg);
+    final hoverBg = Color.lerp(widget.surfaceBg, dc.sidebarHover, 0.72)!;
     final bg = widget.selected
-        ? dc.accentSoft
-        : (_hovered ? dc.slotBg : Colors.transparent);
+        ? selectedBg
+        : (_hovered ? hoverBg : widget.surfaceBg);
 
-    return Semantics(
-      button: true,
-      selected: widget.selected,
-      label: widget.provider.name,
-      onTap: widget.onTap,
-      child: FocusableActionDetector(
-        mouseCursor: SystemMouseCursors.click,
-        onShowHoverHighlight: (v) => setState(() => _hovered = v),
-        onFocusChange: (v) => setState(() => _focused = v),
-        shortcuts: const <ShortcutActivator, Intent>{
-          SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
-          SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
-        },
-        actions: <Type, Action<Intent>>{
-          ActivateIntent: CallbackAction<ActivateIntent>(
-            onInvoke: (_) {
-              widget.onTap();
-              return null;
-            },
-          ),
-          ButtonActivateIntent: CallbackAction<ButtonActivateIntent>(
-            onInvoke: (_) {
-              widget.onTap();
-              return null;
-            },
-          ),
-        },
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.onTap,
-          onSecondaryTapDown: (details) =>
-              _showContextMenu(context, details.globalPosition),
-          child: AnimatedContainer(
-            duration:
-                DontChatTokens.duration(context, DontChatTokens.fastDuration),
-            margin: const EdgeInsets.only(bottom: 3),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
-            decoration: BoxDecoration(
-              color: bg,
-              borderRadius: BorderRadius.circular(DontChatTokens.radiusMd),
-              border: _focused ? Border.all(color: dc.accent, width: 2) : null,
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 3),
+      child: Semantics(
+        button: true,
+        selected: widget.selected,
+        label: widget.provider.name,
+        onTap: widget.onTap,
+        child: FocusableActionDetector(
+          mouseCursor: SystemMouseCursors.click,
+          onShowHoverHighlight: (v) => setState(() => _hovered = v),
+          onFocusChange: (v) => setState(() => _focused = v),
+          shortcuts: const <ShortcutActivator, Intent>{
+            SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+            SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+          },
+          actions: <Type, Action<Intent>>{
+            ActivateIntent: CallbackAction<ActivateIntent>(
+              onInvoke: (_) {
+                widget.onTap();
+                return null;
+              },
             ),
-            child: Row(
-              children: [
-                Container(
-                  width: 26,
-                  height: 26,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: widget.selected ? dc.accent : dc.cardBg,
-                    borderRadius:
-                        BorderRadius.circular(DontChatTokens.radiusXs),
-                  ),
-                child: Text(
-                  widget.provider.badgeText,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w700,
-                    color: widget.selected ? dc.onAccent : dc.textPrimary,
-                  ),
+            ButtonActivateIntent: CallbackAction<ButtonActivateIntent>(
+              onInvoke: (_) {
+                widget.onTap();
+                return null;
+              },
+            ),
+          },
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapDown: (_) => setState(() => _pressed = true),
+            onTapUp: (_) => setState(() => _pressed = false),
+            onTapCancel: () => setState(() => _pressed = false),
+            onTap: widget.onTap,
+            onSecondaryTapDown: (details) =>
+                _showContextMenu(context, details.globalPosition),
+            child: AnimatedScale(
+              scale: _pressed ? 0.97 : 1.0,
+              duration: fastDuration,
+              curve: DontChatTokens.easeSpring,
+              child: AnimatedContainer(
+                duration: fastDuration,
+                curve: DontChatTokens.effectsCurve,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 9,
                 ),
-              ),
-              const SizedBox(width: 9),
-              Expanded(
-                child: Text(
-                  widget.provider.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight:
-                        widget.selected ? FontWeight.w600 : FontWeight.w500,
-                    color: widget.selected ? dc.accentFg : dc.textPrimary,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 6),
-              Text(
-                '${widget.provider.models.length}',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: dc.textMuted,
-                  fontFeatures: DontChatTokens.tabularFeatures,
-                ),
-              ),
-              const SizedBox(width: 6),
-              Container(
-                width: 6.5,
-                height: 6.5,
                 decoration: BoxDecoration(
-                  color: widget.provider.enabled ? dc.successDot : dc.divider,
-                  shape: BoxShape.circle,
+                  color: bg,
+                  borderRadius: BorderRadius.circular(
+                    _pressed ? DontChatTokens.radiusSm : DontChatTokens.radiusMd,
+                  ),
+                  border:
+                      _focused ? Border.all(color: dc.accent, width: 2) : null,
+                ),
+                child: Row(
+                  children: [
+                    AnimatedContainer(
+                      duration: fastDuration,
+                      curve: DontChatTokens.effectsCurve,
+                      width: 26,
+                      height: 26,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: widget.selected ? dc.accent : dc.cardBg,
+                        borderRadius:
+                            BorderRadius.circular(DontChatTokens.radiusXs),
+                      ),
+                      child: Text(
+                        widget.provider.badgeText,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color:
+                              widget.selected ? dc.onAccent : dc.textPrimary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 9),
+                    Expanded(
+                      child: Text(
+                        widget.provider.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: widget.selected
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                          color:
+                              widget.selected ? dc.accentFg : dc.textPrimary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      '${widget.provider.models.length}',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: dc.textMuted,
+                        fontFeatures: DontChatTokens.tabularFeatures,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Container(
+                      width: 6.5,
+                      height: 6.5,
+                      decoration: BoxDecoration(
+                        color: widget.provider.enabled
+                            ? dc.successDot
+                            : dc.divider,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ],
+            ),
           ),
-        ),
         ),
       ),
     );
   }
 }
 
+/// 窄窗口下使用的紧凑横向供应商切换胶囊。
 class _ProviderCompactChip extends StatelessWidget {
   const _ProviderCompactChip({
     required this.provider,
     required this.selected,
     required this.onTap,
-    required this.onDelete,
   });
 
   final ProviderConfig provider;
   final bool selected;
   final VoidCallback onTap;
-  final VoidCallback onDelete;
 
   @override
   Widget build(BuildContext context) {
@@ -1533,10 +2291,10 @@ class _ProviderCompactChip extends StatelessWidget {
       cursor: SystemMouseCursors.click,
       child: GestureDetector(
         onTap: onTap,
-        onSecondaryTap: onDelete,
         child: AnimatedContainer(
           duration:
               DontChatTokens.duration(context, DontChatTokens.fastDuration),
+          curve: DontChatTokens.effectsCurve,
           padding: const EdgeInsets.symmetric(horizontal: 12),
           alignment: Alignment.center,
           decoration: BoxDecoration(
@@ -1657,7 +2415,7 @@ class _M3eFilledFieldState extends State<_M3eFilledField> {
 }
 
 // ============================================================================
-// Tab 3: MCP & Pi Runtime (M3E Segmented List Groups)
+// Tab 3: MCP 与 Pi 运行时
 // ============================================================================
 
 class _McpTab extends StatelessWidget {
@@ -1684,6 +2442,10 @@ class _McpTab extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        const _SettingsPageHeader(
+          title: 'MCP 与运行时',
+          subtitle: '管理内置 Pi Agent 引擎与外部工具服务',
+        ),
         const M3eSectionHeader(title: 'Pi 运行时引擎'),
         M3eSettingsGroup(
           children: [
@@ -1733,7 +2495,10 @@ class _McpTab extends StatelessWidget {
               ),
             ),
             if (piError != null && piError.isNotEmpty)
-              _PiErrorRow(error: piError),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+                child: _PiErrorBanner(error: piError),
+              ),
           ],
         ),
         const SizedBox(height: 24),
@@ -1742,6 +2507,7 @@ class _McpTab extends StatelessWidget {
           subtitle: '为 Agent 扩展本地与外部工具能力',
         ),
         M3eSettingsGroup(
+          itemSpacing: 4,
           children: [
             for (final server in state.mcpServers)
               M3eSettingsItem(
@@ -1786,16 +2552,16 @@ class _McpTab extends StatelessWidget {
   }
 }
 
-class _PiErrorRow extends StatefulWidget {
-  const _PiErrorRow({required this.error});
+class _PiErrorBanner extends StatefulWidget {
+  const _PiErrorBanner({required this.error});
 
   final String error;
 
   @override
-  State<_PiErrorRow> createState() => _PiErrorRowState();
+  State<_PiErrorBanner> createState() => _PiErrorBannerState();
 }
 
-class _PiErrorRowState extends State<_PiErrorRow> {
+class _PiErrorBannerState extends State<_PiErrorBanner> {
   bool _copied = false;
 
   Future<void> _copyError() async {
@@ -1810,8 +2576,11 @@ class _PiErrorRowState extends State<_PiErrorRow> {
   Widget build(BuildContext context) {
     final dc = context.dc;
     return Container(
-      color: dc.dangerBg,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      decoration: BoxDecoration(
+        color: dc.dangerBg,
+        borderRadius: BorderRadius.circular(DontChatTokens.radiusMd),
+      ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1851,7 +2620,7 @@ class _PiErrorRowState extends State<_PiErrorRow> {
 }
 
 // ============================================================================
-// Tab 4: Appearance (M3E Segmented List Group)
+// Tab 4: 外观设置
 // ============================================================================
 
 class _AppearanceTab extends StatelessWidget {
@@ -1865,6 +2634,10 @@ class _AppearanceTab extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        const _SettingsPageHeader(
+          title: '外观',
+          subtitle: '调整浅色与深色主题，主窗口与设置窗口将实时同步',
+        ),
         const M3eSectionHeader(title: '界面外观'),
         M3eSettingsGroup(
           children: [

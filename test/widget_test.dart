@@ -45,6 +45,17 @@ void main() {
     expect(closedDecoration.boxShadow, isNull);
     expect(find.text('搜索模型或供应商...'), findsNothing);
 
+    // 模型名称与供应商名称应上下排布且左对齐
+    final headerTexts = find.descendant(
+      of: triggerContainerFinder,
+      matching: find.byType(Text),
+    );
+    expect(headerTexts, findsNWidgets(2));
+    final modelRect = tester.getRect(headerTexts.at(0));
+    final providerRect = tester.getRect(headerTexts.at(1));
+    expect(modelRect.bottom, lessThanOrEqualTo(providerRect.top));
+    expect(modelRect.left, closeTo(providerRect.left, 0.5));
+
     // Open dropdown: M3E tonal fill + squircle morph (10px), no border/glow
     await tester.tap(triggerContainerFinder);
     await tester.pumpAndSettle();

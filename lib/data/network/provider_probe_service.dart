@@ -133,21 +133,25 @@ class ProviderProbeService {
 
     final data = res.data;
     final items = <ModelInfo>[];
+    final seenIds = <String>{};
     if (data is Map<String, dynamic>) {
       final list = (data['data'] ?? data['models']) as List?;
       if (list != null) {
         for (final entry in list.whereType<Map<String, dynamic>>()) {
-          final rawId = (entry['id'] ?? entry['name'] ?? '').toString();
+          final rawId = (entry['id'] ?? entry['name'] ?? '').toString().trim();
           if (rawId.isEmpty) continue;
-          final cleanId = rawId.startsWith('models/') ? rawId.substring(7) : rawId;
+          final cleanId =
+              rawId.startsWith('models/') ? rawId.substring(7).trim() : rawId;
+          if (cleanId.isEmpty || !seenIds.add(cleanId)) continue;
           final displayName = (entry['display_name'] ??
                   entry['displayName'] ??
                   cleanId)
-              .toString();
+              .toString()
+              .trim();
           items.add(
             ModelInfo(
               id: cleanId,
-              name: displayName,
+              name: displayName.isNotEmpty ? displayName : cleanId,
               providerId: provider.id,
               providerName: provider.name,
               isLocal: provider.isLocal,
@@ -165,7 +169,8 @@ class ProviderProbeService {
       }
     }
 
-    return items.take(50).toList();
+    // 返回全部去重后的远端模型，由用户在弹窗中按需筛选加入
+    return items;
   }
 
   static String _trimSlash(String url) =>

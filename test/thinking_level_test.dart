@@ -62,7 +62,7 @@ void main() {
   });
 
   group('Composer deep thinking UI', () {
-    testWidgets('supports toggling on/off and choosing intensity levels',
+    testWidgets('uses a single button to open popover and choose intensity',
         (WidgetTester tester) async {
       tester.view.physicalSize = const Size(1440, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -72,37 +72,16 @@ void main() {
       await tester.pumpWidget(const ProviderScope(child: DontChatApp()));
       await tester.pumpAndSettle();
 
-      final toggleFinder = find.byKey(const ValueKey('thinking_toggle_button'));
       final levelFinder = find.byKey(const ValueKey('thinking_level_button'));
 
-      expect(toggleFinder, findsOneWidget);
       expect(levelFinder, findsOneWidget);
+      expect(find.byKey(const ValueKey('thinking_toggle_button')), findsNothing);
       expect(
-        find.descendant(of: toggleFinder, matching: find.text('深度思考 · 中')),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(of: levelFinder, matching: find.byType(Text)),
-        findsNothing,
-      );
-
-      // Click left side to turn deep thinking off.
-      await tester.tap(toggleFinder);
-      await tester.pumpAndSettle();
-      expect(
-        find.descendant(of: toggleFinder, matching: find.text('深度思考')),
+        find.descendant(of: levelFinder, matching: find.text('深度思考 · 中')),
         findsOneWidget,
       );
 
-      // Click left side again to restore previous intensity (中).
-      await tester.tap(toggleFinder);
-      await tester.pumpAndSettle();
-      expect(
-        find.descendant(of: toggleFinder, matching: find.text('深度思考 · 中')),
-        findsOneWidget,
-      );
-
-      // Open intensity popover and select "高".
+      // 点击单个按钮打开强度选择菜单并选择“高”
       await tester.tap(levelFinder);
       await tester.pumpAndSettle();
       expect(find.text('深度思考强度'), findsOneWidget);
@@ -116,32 +95,27 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('深度思考强度'), findsNothing);
       expect(
-        find.descendant(of: toggleFinder, matching: find.text('深度思考 · 高')),
+        find.descendant(of: levelFinder, matching: find.text('深度思考 · 高')),
         findsOneWidget,
       );
 
-      // Toggle off then back on: should remember "高".
-      await tester.tap(toggleFinder);
-      await tester.pumpAndSettle();
-      expect(
-        find.descendant(of: toggleFinder, matching: find.text('深度思考')),
-        findsOneWidget,
-      );
-
-      await tester.tap(toggleFinder);
-      await tester.pumpAndSettle();
-      expect(
-        find.descendant(of: toggleFinder, matching: find.text('深度思考 · 高')),
-        findsOneWidget,
-      );
-
-      // Open popover and turn off via "关闭" option.
+      // 再次点击菜单可选择“关闭”
       await tester.tap(levelFinder);
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('thinking_option_off')));
       await tester.pumpAndSettle();
       expect(
-        find.descendant(of: toggleFinder, matching: find.text('深度思考')),
+        find.descendant(of: levelFinder, matching: find.text('深度思考')),
+        findsOneWidget,
+      );
+
+      // 再次点击打开菜单并选择“低”，恢复开启状态
+      await tester.tap(levelFinder);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('thinking_option_low')));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: levelFinder, matching: find.text('深度思考 · 低')),
         findsOneWidget,
       );
     });

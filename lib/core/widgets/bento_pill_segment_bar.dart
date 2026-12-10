@@ -182,7 +182,7 @@ class _BentoPillSegmentBarState<T> extends State<BentoPillSegmentBar<T>> {
                             curve: DontChatTokens.easeOut,
                             decoration: BoxDecoration(
                               color: i == activeIdx
-                                  ? Colors.transparent
+                                  ? unselectedBg.withValues(alpha: 0)
                                   : (_hoveredIndex == i
                                       ? dc.slotHover
                                       : unselectedBg),

@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../core/pi/pi_rpc_event.dart';
 import '../core/pi/pi_runtime_service.dart';
+import '../core/window/settings_window_service.dart';
 import '../data/database/dontchat_database.dart';
 import '../data/network/provider_probe_service.dart';
 import '../data/network/title_generation_service.dart';
@@ -14,7 +15,7 @@ import '../models/chat_models.dart';
 
 enum MainViewMode { chat, settings }
 
-enum SettingsTab { general, models, mcp, appearance }
+enum SettingsTab { general, appearance, models, mcp }
 
 enum TitleGenerationTiming { firstMessage, everyMessage }
 
@@ -229,6 +230,9 @@ class AppStateNotifier extends Notifier<AppState> {
   DontChatDatabase? _db;
   StreamSubscription<PiRpcEvent>? _eventSub;
   StreamSubscription<PiRuntimeStatus>? _statusSub;
+  StreamSubscription<SettingsSyncEvent>? _windowSyncSub;
+  StreamSubscription<String>? _windowTabSub;
+  StreamSubscription<void>? _windowRestartPiSub;
   Timer? _flushTimer;
   Timer? _searchDebounce;
   final StringBuffer _pendingTextDelta = StringBuffer();
@@ -247,6 +251,7 @@ class AppStateNotifier extends Notifier<AppState> {
   @override
   AppState build() {
     final pi = ref.read(piRuntimeServiceProvider);
+    final windowService = ref.read(settingsWindowServiceProvider);
 
     _statusSub?.cancel();
     _statusSub = pi.statusStream.listen((status) {
@@ -256,16 +261,45 @@ class AppStateNotifier extends Notifier<AppState> {
         piError: pi.lastError,
         clearPiError: pi.lastError == null,
       );
+      if (windowService.isStandaloneWindowActive) {
+        unawaited(
+          windowService.broadcastSync(
+            topic: 'pi_status',
+            piStatusPayload: _buildPiStatusPayload(),
+          ),
+        );
+      }
     });
 
     _eventSub?.cancel();
     _eventSub = pi.events.listen(_handlePiEvent);
+
+    _windowSyncSub?.cancel();
+    _windowSyncSub = windowService.syncEvents.listen(_handleWindowSyncEvent);
+
+    _windowTabSub?.cancel();
+    _windowTabSub = windowService.selectTabEvents.listen((tabName) {
+      final tab = SettingsTab.values.where((t) => t.name == tabName).firstOrNull;
+      if (tab != null) {
+        setSettingsTab(tab);
+      }
+    });
+
+    _windowRestartPiSub?.cancel();
+    _windowRestartPiSub = windowService.restartPiRequests.listen((_) {
+      if (!windowService.isSettingsWindowEngine) {
+        unawaited(ensurePiRunning(forceRestart: true));
+      }
+    });
 
     ref.onDispose(() {
       _flushTimer?.cancel();
       _searchDebounce?.cancel();
       _eventSub?.cancel();
       _statusSub?.cancel();
+      _windowSyncSub?.cancel();
+      _windowTabSub?.cancel();
+      _windowRestartPiSub?.cancel();
       _db?.close();
     });
 
@@ -334,150 +368,7 @@ class AppStateNotifier extends Notifier<AppState> {
         );
       }
 
-      // Restore theme mode
-      final themeStr = await db.getKv('theme_mode');
-      if (themeStr != null) {
-        final mode = ThemeMode.values.firstWhere(
-          (e) => e.name == themeStr,
-          orElse: () => ThemeMode.light,
-        );
-        state = state.copyWith(themeMode: mode);
-      }
-
-      // Restore deleted built-in provider IDs so deleted defaults stay deleted
-      final deletedBuiltinStr = await db.getKv('deleted_builtin_providers');
-      if (deletedBuiltinStr != null && deletedBuiltinStr.isNotEmpty) {
-        final decoded = jsonDecode(deletedBuiltinStr);
-        if (decoded is List) {
-          _deletedBuiltinProviderIds
-            ..clear()
-            ..addAll(decoded.whereType<String>());
-        }
-      }
-
-      // Restore provider overrides + Keychain API keys
-      final providersMetaStr = await db.getKv('providers_meta');
-      final metaMap = providersMetaStr != null
-          ? (jsonDecode(providersMetaStr) as Map<String, dynamic>?) ?? const {}
-          : const <String, dynamic>{};
-
-      final restoredProviders = <ProviderConfig>[];
-      for (final p in state.providers) {
-        if (_deletedBuiltinProviderIds.contains(p.id)) continue;
-        final apiKey = await keyStore.readApiKey(p.id) ?? p.apiKey;
-        final meta = metaMap[p.id] as Map<String, dynamic>?;
-        final savedModelsRaw = meta?['models'] as List?;
-        final restoredModels = savedModelsRaw == null
-            ? p.models
-            : [
-                for (final m in savedModelsRaw.whereType<Map<String, dynamic>>())
-                  ModelInfo(
-                    id: m['id'] as String? ?? '',
-                    name: m['name'] as String? ?? (m['id'] as String? ?? ''),
-                    providerId: p.id,
-                    providerName: p.name,
-                    uid: _nextModelUid(),
-                    isLocal: p.isLocal,
-                    enabled: m['enabled'] as bool? ?? true,
-                    supportsThinking: m['supportsThinking'] as bool? ?? false,
-                    supportsVision: m['supportsVision'] as bool? ?? true,
-                    contextWindow:
-                        (m['contextWindow'] as num?)?.toInt() ?? 128000,
-                    maxTokens: (m['maxTokens'] as num?)?.toInt() ?? 16384,
-                  ),
-              ];
-        restoredProviders.add(
-          p.copyWith(
-            apiKey: apiKey,
-            baseUrl: meta?['baseUrl'] as String? ?? p.baseUrl,
-            enabled: meta?['enabled'] as bool? ?? p.enabled,
-            models: restoredModels,
-          ),
-        );
-      }
-
-      // Restore user-added custom providers
-      final customStr = await db.getKv('custom_providers');
-      if (customStr != null && customStr.isNotEmpty) {
-        final decoded = jsonDecode(customStr);
-        if (decoded is List) {
-          for (final item in decoded.whereType<Map<String, dynamic>>()) {
-            final id = item['id'] as String? ?? '';
-            final name = item['name'] as String? ?? '';
-            if (id.isEmpty || name.isEmpty) continue;
-            final apiKey = await keyStore.readApiKey(id) ?? '';
-            final rawModels = item['models'] as List? ?? const [];
-            final models = <ModelInfo>[
-              for (final m in rawModels.whereType<Map<String, dynamic>>())
-                ModelInfo(
-                  id: m['id'] as String? ?? '',
-                  name: m['name'] as String? ?? (m['id'] as String? ?? ''),
-                  providerId: id,
-                  providerName: name,
-                  uid: _nextModelUid(),
-                  enabled: m['enabled'] as bool? ?? true,
-                  supportsThinking: m['supportsThinking'] as bool? ?? false,
-                  supportsVision: m['supportsVision'] as bool? ?? true,
-                  contextWindow:
-                      (m['contextWindow'] as num?)?.toInt() ?? 128000,
-                  maxTokens: (m['maxTokens'] as num?)?.toInt() ?? 16384,
-                ),
-            ];
-            restoredProviders.add(
-              ProviderConfig(
-                id: id,
-                name: name,
-                description: item['description'] as String? ?? '自定义兼容接口',
-                badgeText: item['badgeText'] as String? ??
-                    name.substring(0, 1).toUpperCase(),
-                baseUrl: item['baseUrl'] as String? ?? '',
-                apiKeyEnvVar: item['apiKeyEnvVar'] as String? ?? 'OPENAI_API_KEY',
-                apiKey: apiKey,
-                enabled: item['enabled'] as bool? ?? true,
-                isCustom: true,
-                models: models,
-              ),
-            );
-          }
-        }
-      }
-      final validSelectedProviderId =
-          restoredProviders.any((p) => p.id == state.selectedProviderId)
-              ? state.selectedProviderId
-              : (restoredProviders.firstOrNull?.id ?? '');
-      state = state.copyWith(
-        providers: restoredProviders,
-        selectedProviderId: validSelectedProviderId,
-      );
-
-      // Restore active model (or fall back to first available user model)
-      final savedModelSpec = await db.getKv('active_model_spec');
-      if (savedModelSpec != null) {
-        final matched = state.allEnabledModels.where(
-          (m) => m.piModelSpec == savedModelSpec,
-        );
-        if (matched.isNotEmpty) {
-          state = state.copyWith(activeModel: matched.first);
-        }
-      }
-      if (state.activeModel == null && state.allEnabledModels.isNotEmpty) {
-        state = state.copyWith(activeModel: state.allEnabledModels.first);
-      }
-
-      // Restore auto title generation settings
-      final autoTitleStr = await db.getKv('auto_generate_title');
-      final savedTitleModelKey = await db.getKv('title_model_key');
-      final timingStr = await db.getKv('title_generation_timing');
-      final restoredTiming = timingStr == null
-          ? state.titleGenerationTiming
-          : TitleGenerationTiming.values.firstWhere(
-              (e) => e.name == timingStr,
-              orElse: () => TitleGenerationTiming.firstMessage,
-            );
-      final normalizedTitleModelKey =
-          (savedTitleModelKey != null && savedTitleModelKey.isNotEmpty)
-              ? savedTitleModelKey
-              : null;
+      await _hydrateSettingsFromStorage(db, keyStore);
 
       // Restore deep thinking level settings
       final savedThinkingLevel = await db.getKv('thinking_level');
@@ -498,18 +389,239 @@ class AppStateNotifier extends Notifier<AppState> {
           : ThinkingLevel.medium;
 
       state = state.copyWith(
-        autoGenerateTitle: autoTitleStr == null
-            ? state.autoGenerateTitle
-            : autoTitleStr != 'false',
-        titleModelKey: normalizedTitleModelKey,
-        clearTitleModelKey: normalizedTitleModelKey == null,
-        titleGenerationTiming: restoredTiming,
         thinkingLevel: restoredThinking,
         lastActiveThinkingLevel: restoredLastActive,
       );
     } catch (_) {
       // Running in unit/widget test without native path_provider; keep in-memory state.
     }
+  }
+
+  /// 从 SQLite 与系统钥匙串加载全部设置项（启动初始化与跨窗口实时同步复用）。
+  Future<void> _hydrateSettingsFromStorage(
+    DontChatDatabase db,
+    SecureKeyStore keyStore,
+  ) async {
+    // Restore theme mode
+    final themeStr = await db.getKv('theme_mode');
+    if (themeStr != null) {
+      final mode = ThemeMode.values.firstWhere(
+        (e) => e.name == themeStr,
+        orElse: () => ThemeMode.light,
+      );
+      state = state.copyWith(themeMode: mode);
+    }
+
+    // Restore deleted built-in provider IDs so deleted defaults stay deleted
+    _deletedBuiltinProviderIds.clear();
+    final deletedBuiltinStr = await db.getKv('deleted_builtin_providers');
+    if (deletedBuiltinStr != null && deletedBuiltinStr.isNotEmpty) {
+      final decoded = jsonDecode(deletedBuiltinStr);
+      if (decoded is List) {
+        _deletedBuiltinProviderIds.addAll(decoded.whereType<String>());
+      }
+    }
+
+    // Restore provider overrides + Keychain API keys from fresh built-in seed list
+    final providersMetaStr = await db.getKv('providers_meta');
+    final metaMap = providersMetaStr != null
+        ? (jsonDecode(providersMetaStr) as Map<String, dynamic>?) ?? const {}
+        : const <String, dynamic>{};
+
+    final restoredProviders = <ProviderConfig>[];
+    for (final p in _seedProviders()) {
+      if (_deletedBuiltinProviderIds.contains(p.id)) continue;
+      final apiKey = await keyStore.readApiKey(p.id) ?? p.apiKey;
+      final meta = metaMap[p.id] as Map<String, dynamic>?;
+      final savedModelsRaw = meta?['models'] as List?;
+      final restoredModels = savedModelsRaw == null
+          ? p.models
+          : [
+              for (final m in savedModelsRaw.whereType<Map<String, dynamic>>())
+                ModelInfo(
+                  id: m['id'] as String? ?? '',
+                  name: m['name'] as String? ?? (m['id'] as String? ?? ''),
+                  providerId: p.id,
+                  providerName: p.name,
+                  uid: _nextModelUid(),
+                  isLocal: p.isLocal,
+                  enabled: m['enabled'] as bool? ?? true,
+                  supportsThinking: m['supportsThinking'] as bool? ?? false,
+                  supportsVision: m['supportsVision'] as bool? ?? true,
+                  contextWindow:
+                      (m['contextWindow'] as num?)?.toInt() ?? 128000,
+                  maxTokens: (m['maxTokens'] as num?)?.toInt() ?? 16384,
+                ),
+            ];
+      restoredProviders.add(
+        p.copyWith(
+          apiKey: apiKey,
+          baseUrl: meta?['baseUrl'] as String? ?? p.baseUrl,
+          enabled: meta?['enabled'] as bool? ?? p.enabled,
+          models: restoredModels,
+        ),
+      );
+    }
+
+    // Restore user-added custom providers
+    final customStr = await db.getKv('custom_providers');
+    if (customStr != null && customStr.isNotEmpty) {
+      final decoded = jsonDecode(customStr);
+      if (decoded is List) {
+        for (final item in decoded.whereType<Map<String, dynamic>>()) {
+          final id = item['id'] as String? ?? '';
+          final name = item['name'] as String? ?? '';
+          if (id.isEmpty || name.isEmpty) continue;
+          final apiKey = await keyStore.readApiKey(id) ?? '';
+          final rawModels = item['models'] as List? ?? const [];
+          final models = <ModelInfo>[
+            for (final m in rawModels.whereType<Map<String, dynamic>>())
+              ModelInfo(
+                id: m['id'] as String? ?? '',
+                name: m['name'] as String? ?? (m['id'] as String? ?? ''),
+                providerId: id,
+                providerName: name,
+                uid: _nextModelUid(),
+                enabled: m['enabled'] as bool? ?? true,
+                supportsThinking: m['supportsThinking'] as bool? ?? false,
+                supportsVision: m['supportsVision'] as bool? ?? true,
+                contextWindow:
+                    (m['contextWindow'] as num?)?.toInt() ?? 128000,
+                maxTokens: (m['maxTokens'] as num?)?.toInt() ?? 16384,
+              ),
+          ];
+          restoredProviders.add(
+            ProviderConfig(
+              id: id,
+              name: name,
+              description: item['description'] as String? ?? '自定义兼容接口',
+              badgeText: item['badgeText'] as String? ??
+                  name.substring(0, 1).toUpperCase(),
+              baseUrl: item['baseUrl'] as String? ?? '',
+              apiKeyEnvVar: item['apiKeyEnvVar'] as String? ?? 'OPENAI_API_KEY',
+              apiKey: apiKey,
+              enabled: item['enabled'] as bool? ?? true,
+              isCustom: true,
+              models: models,
+            ),
+          );
+        }
+      }
+    }
+
+    final validSelectedProviderId =
+        restoredProviders.any((p) => p.id == state.selectedProviderId)
+            ? state.selectedProviderId
+            : (restoredProviders.firstOrNull?.id ?? '');
+    state = state.copyWith(
+      providers: restoredProviders,
+      selectedProviderId: validSelectedProviderId,
+    );
+
+    // Restore active model (or fall back to first available enabled model)
+    final savedModelSpec = await db.getKv('active_model_spec');
+    final enabledModels = state.allEnabledModels;
+    ModelInfo? nextActiveModel;
+    if (savedModelSpec != null) {
+      nextActiveModel = enabledModels
+          .where((m) => m.piModelSpec == savedModelSpec)
+          .firstOrNull;
+    }
+    if (nextActiveModel == null && state.activeModel != null) {
+      nextActiveModel = enabledModels
+          .where((m) => m.piModelSpec == state.activeModel!.piModelSpec)
+          .firstOrNull;
+    }
+    nextActiveModel ??= enabledModels.firstOrNull;
+    state = state.copyWith(
+      activeModel: nextActiveModel,
+      clearActiveModel: nextActiveModel == null,
+    );
+
+    // Restore auto title generation settings
+    final autoTitleStr = await db.getKv('auto_generate_title');
+    final savedTitleModelKey = await db.getKv('title_model_key');
+    final timingStr = await db.getKv('title_generation_timing');
+    final restoredTiming = timingStr == null
+        ? state.titleGenerationTiming
+        : TitleGenerationTiming.values.firstWhere(
+            (e) => e.name == timingStr,
+            orElse: () => TitleGenerationTiming.firstMessage,
+          );
+    final normalizedTitleModelKey =
+        (savedTitleModelKey != null && savedTitleModelKey.isNotEmpty)
+            ? savedTitleModelKey
+            : null;
+
+    // Restore MCP server toggles
+    final mcpEnabledStr = await db.getKv('mcp_servers_enabled');
+    var restoredMcpServers = state.mcpServers;
+    if (mcpEnabledStr != null && mcpEnabledStr.isNotEmpty) {
+      final decoded = jsonDecode(mcpEnabledStr);
+      if (decoded is List) {
+        final enabledSet = decoded.whereType<String>().toSet();
+        restoredMcpServers = [
+          for (final s in _seedMcpServers())
+            s.copyWith(enabled: enabledSet.contains(s.id)),
+        ];
+      }
+    }
+
+    state = state.copyWith(
+      autoGenerateTitle: autoTitleStr == null
+          ? state.autoGenerateTitle
+          : autoTitleStr != 'false',
+      titleModelKey: normalizedTitleModelKey,
+      clearTitleModelKey: normalizedTitleModelKey == null,
+      titleGenerationTiming: restoredTiming,
+      mcpServers: restoredMcpServers,
+    );
+  }
+
+  /// 跨窗口收到配置变更通知时，从本地存储重载最新设置。
+  Future<void> reloadSettingsFromStorage() async {
+    final db = _db;
+    if (db == null || !ref.mounted) return;
+    final keyStore = ref.read(secureKeyStoreProvider);
+    try {
+      await _hydrateSettingsFromStorage(db, keyStore);
+    } catch (_) {}
+  }
+
+  Map<String, dynamic> _buildPiStatusPayload() => {
+        'status': state.piStatus.name,
+        if (state.piBinaryPath != null) 'binaryPath': state.piBinaryPath,
+        if (state.piError != null) 'error': state.piError,
+      };
+
+  void _handleWindowSyncEvent(SettingsSyncEvent event) {
+    if (!ref.mounted) return;
+    if (event.topic == 'theme' && event.themeModeName != null) {
+      final mode = ThemeMode.values.firstWhere(
+        (e) => e.name == event.themeModeName,
+        orElse: () => state.themeMode,
+      );
+      state = state.copyWith(themeMode: mode);
+      return;
+    }
+    if (event.topic == 'pi_status' && event.piStatusPayload != null) {
+      final payload = event.piStatusPayload!;
+      final statusName = payload['status'] as String?;
+      final status = PiRuntimeStatus.values.firstWhere(
+        (e) => e.name == statusName,
+        orElse: () => state.piStatus,
+      );
+      final binaryPath = payload['binaryPath'] as String?;
+      final error = payload['error'] as String?;
+      state = state.copyWith(
+        piStatus: status,
+        piBinaryPath: binaryPath ?? state.piBinaryPath,
+        piError: error,
+        clearPiError: error == null,
+      );
+      return;
+    }
+    unawaited(reloadSettingsFromStorage());
   }
 
   int _computeProvidersSignature() => Object.hashAll([
@@ -568,10 +680,19 @@ class AppStateNotifier extends Notifier<AppState> {
     bool forceRestart = false,
     List<ChatMessage> priorMessages = const [],
   }) async {
+    final windowService = ref.read(settingsWindowServiceProvider);
+    if (windowService.isSettingsWindowEngine) {
+      // 独立设置窗口不直接启动 Pi 子进程，而是转发给主窗口统一管理
+      await windowService.requestRestartPi();
+      return true;
+    }
+
     final pi = ref.read(piRuntimeServiceProvider);
     final desiredThreadId = state.activeThread.id;
-    final desiredDir = state.activeThread.workingDirectory;
     final desiredTools = state.activeThread.agentEnabled;
+    // 仅对话模式下不挂载自定义工作目录，避免底层进程关联到用户项目目录
+    final desiredDir =
+        desiredTools ? state.activeThread.workingDirectory : null;
     final providersSig = _computeProvidersSignature();
 
     if (!forceRestart &&
@@ -614,7 +735,13 @@ class AppStateNotifier extends Notifier<AppState> {
 
   void setThemeMode(ThemeMode mode) {
     state = state.copyWith(themeMode: mode);
-    _db?.setKv('theme_mode', mode.name);
+    unawaited(() async {
+      await _db?.setKv('theme_mode', mode.name);
+      await ref.read(settingsWindowServiceProvider).broadcastSync(
+            topic: 'theme',
+            themeModeName: mode.name,
+          );
+    }());
   }
 
   void toggleSidebar() {
@@ -622,6 +749,24 @@ class AppStateNotifier extends Notifier<AppState> {
   }
 
   void openSettings([SettingsTab? tab]) {
+    final windowService = ref.read(settingsWindowServiceProvider);
+    if (windowService.isStandaloneWindowActive) {
+      final targetTab = tab ?? state.settingsTab;
+      // macOS 原生独立窗口模式：保留主窗口在对话页，直接唤起或置顶设置窗口
+      state = state.copyWith(
+        mainViewMode: MainViewMode.chat,
+        settingsTab: targetTab,
+        clearProbeStatusMessage: true,
+      );
+      unawaited(
+        windowService.openWindow(
+          tabName: targetTab.name,
+          piStatusPayload: _buildPiStatusPayload(),
+        ),
+      );
+      return;
+    }
+
     state = state.copyWith(
       mainViewMode: MainViewMode.settings,
       settingsTab: tab ?? state.settingsTab,
@@ -630,6 +775,10 @@ class AppStateNotifier extends Notifier<AppState> {
   }
 
   void backToChat() {
+    final windowService = ref.read(settingsWindowServiceProvider);
+    if (windowService.isStandaloneWindowActive) {
+      unawaited(windowService.closeWindow());
+    }
     state = state.copyWith(mainViewMode: MainViewMode.chat);
   }
 
@@ -803,9 +952,12 @@ class AppStateNotifier extends Notifier<AppState> {
 
   void setActiveThreadWorkingDirectory(String? directoryPath) {
     final active = state.activeThread;
+    final trimmed = directoryPath?.trim();
+    final hasCustomDir = trimmed != null && trimmed.isNotEmpty;
     final updated = active.copyWith(
-      workingDirectory: directoryPath,
-      agentEnabled: directoryPath != null ? true : active.agentEnabled,
+      workingDirectory: hasCustomDir ? trimmed : null,
+      clearWorkingDirectory: !hasCustomDir,
+      agentEnabled: hasCustomDir ? true : active.agentEnabled,
     );
     _replaceActiveThread(updated);
     _db?.upsertThread(updated);
@@ -874,17 +1026,25 @@ class AppStateNotifier extends Notifier<AppState> {
 
   void updateProvider(
     String providerId, {
+    String? name,
     String? apiKey,
     String? baseUrl,
     bool? enabled,
     int? latencyMs,
     List<ModelInfo>? models,
   }) {
+    final trimmedName = name?.trim();
     state = state.copyWith(
       providers: [
         for (final p in state.providers)
           if (p.id == providerId)
             p.copyWith(
+              name: (trimmedName != null && trimmedName.isNotEmpty)
+                  ? trimmedName
+                  : p.name,
+              badgeText: (trimmedName != null && trimmedName.isNotEmpty)
+                  ? trimmedName.substring(0, 1).toUpperCase()
+                  : p.badgeText,
               apiKey: apiKey ?? p.apiKey,
               baseUrl: baseUrl ?? p.baseUrl,
               enabled: enabled ?? p.enabled,
@@ -896,10 +1056,15 @@ class AppStateNotifier extends Notifier<AppState> {
       ],
     );
 
-    if (apiKey != null) {
-      ref.read(secureKeyStoreProvider).writeApiKey(providerId, apiKey);
-    }
-    _persistProvidersMeta();
+    final keyWrite = apiKey != null
+        ? ref.read(secureKeyStoreProvider).writeApiKey(providerId, apiKey)
+        : null;
+    _persistProvidersMeta(pendingWrite: keyWrite);
+  }
+
+  /// 使用草稿参数检测接口连通性（供编辑/新建供应商弹窗使用，不提前改写已保存状态）。
+  Future<ProviderProbeResult> probeProviderDraft(ProviderConfig draft) {
+    return ref.read(providerProbeServiceProvider).pingProvider(draft);
   }
 
   Future<void> testProviderConnection(String providerId) async {
@@ -920,8 +1085,12 @@ class AppStateNotifier extends Notifier<AppState> {
     );
   }
 
-  Future<void> refreshProviderModels(String providerId) async {
-    final provider = state.providers.firstWhere((p) => p.id == providerId);
+  /// 从远端接口拉取供应商模型列表，不直接写入本地配置，由弹窗供用户挑选
+  Future<List<ModelInfo>?> fetchRemoteProviderModels(String providerId) async {
+    final provider =
+        state.providers.where((p) => p.id == providerId).firstOrNull;
+    if (provider == null) return null;
+
     state = state.copyWith(
       refreshingModelsProviderId: providerId,
       probeStatusMessage: '正在获取模型列表...',
@@ -930,43 +1099,133 @@ class AppStateNotifier extends Notifier<AppState> {
     try {
       final fetched =
           await ref.read(providerProbeServiceProvider).fetchModels(provider);
-      if (fetched.isNotEmpty) {
-        final existingById = {
-          for (final m in provider.models)
-            if (m.id.trim().isNotEmpty) m.id.trim(): m,
-        };
-        final merged = <ModelInfo>[...provider.models];
-        var addedCount = 0;
-        for (final item in fetched) {
-          final cleanId = item.id.trim();
-          if (cleanId.isEmpty || existingById.containsKey(cleanId)) continue;
-          merged.add(item.copyWith(uid: _nextModelUid()));
-          existingById[cleanId] = item;
-          addedCount++;
-        }
+      if (!ref.mounted) return null;
 
-        updateProvider(providerId, models: merged);
-        if (state.activeModel == null && state.allEnabledModels.isNotEmpty) {
-          selectModel(state.allEnabledModels.first);
-        }
-        state = state.copyWith(
-          clearRefreshingModels: true,
-          probeStatusMessage: addedCount > 0
-              ? '已获取 ${fetched.length} 个模型（新增 $addedCount 个）'
-              : '模型列表已是最新（共 ${fetched.length} 个）',
-        );
-      } else {
+      if (fetched.isEmpty) {
         state = state.copyWith(
           clearRefreshingModels: true,
           probeStatusMessage: '接口未返回模型列表',
         );
+        return null;
       }
+
+      state = state.copyWith(
+        clearRefreshingModels: true,
+        probeStatusMessage: '已获取 ${fetched.length} 个远端模型，请选择要加入的模型',
+      );
+      return fetched;
     } catch (e) {
+      if (!ref.mounted) return null;
       state = state.copyWith(
         clearRefreshingModels: true,
         probeStatusMessage: '获取失败：$e',
       );
+      return null;
     }
+  }
+
+  /// 按用户在弹窗中的全量选择结果同步供应商模型：
+  /// - 保留未在远端列表中的本地自定义模型
+  /// - 保留仍处于开启状态的已有模型及其自定义配置（别名、思考/视觉、窗口大小等）
+  /// - 新增新勾选的远端模型，移除在远端列表中被关闭的已有模型
+  void syncFetchedProviderModels(
+    String providerId, {
+    required List<ModelInfo> fetchedModels,
+    required Set<String> selectedModelIds,
+  }) {
+    final provider =
+        state.providers.where((p) => p.id == providerId).firstOrNull;
+    if (provider == null) return;
+
+    final fetchedIds = {
+      for (final m in fetchedModels)
+        if (m.id.trim().isNotEmpty) m.id.trim(),
+    };
+    final normalizedSelected = {
+      for (final id in selectedModelIds)
+        if (id.trim().isNotEmpty) id.trim(),
+    };
+
+    final updatedModels = <ModelInfo>[];
+    final keptIds = <String>{};
+    var removedCount = 0;
+
+    for (final existing in provider.models) {
+      final cleanId = existing.id.trim();
+      final managedByRemote = cleanId.isNotEmpty && fetchedIds.contains(cleanId);
+      if (managedByRemote && !normalizedSelected.contains(cleanId)) {
+        removedCount++;
+        continue;
+      }
+      updatedModels.add(existing);
+      if (cleanId.isNotEmpty) keptIds.add(cleanId);
+    }
+
+    var addedCount = 0;
+    for (final remote in fetchedModels) {
+      final cleanId = remote.id.trim();
+      if (cleanId.isEmpty ||
+          !normalizedSelected.contains(cleanId) ||
+          keptIds.contains(cleanId)) {
+        continue;
+      }
+      updatedModels.add(remote.copyWith(uid: _nextModelUid(), enabled: true));
+      keptIds.add(cleanId);
+      addedCount++;
+    }
+
+    final nextProviders = [
+      for (final p in state.providers)
+        if (p.id == providerId) p.copyWith(models: updatedModels) else p,
+    ];
+
+    final currentActive = state.activeModel;
+    ModelInfo? nextActive = currentActive;
+    var shouldClearActive = false;
+    var activeChanged = false;
+
+    if (currentActive != null && currentActive.providerId == providerId) {
+      final stillExists = updatedModels.any(
+        (m) =>
+            m.enabled &&
+            ((currentActive.uid.isNotEmpty && m.uid == currentActive.uid) ||
+                m.id.trim() == currentActive.id.trim()),
+      );
+      if (!stillExists) {
+        nextActive = _firstEnabledModelIn(nextProviders);
+        shouldClearActive = nextActive == null;
+        activeChanged = true;
+      }
+    } else if (currentActive == null) {
+      final fallback = _firstEnabledModelIn(nextProviders);
+      if (fallback != null) {
+        nextActive = fallback;
+        activeChanged = true;
+      }
+    }
+
+    final String statusMessage;
+    if (addedCount == 0 && removedCount == 0) {
+      statusMessage = '模型列表未做更改';
+    } else {
+      final summaryParts = [
+        if (addedCount > 0) '新增 $addedCount 个',
+        if (removedCount > 0) '移除 $removedCount 个',
+      ];
+      statusMessage = '已更新模型列表：${summaryParts.join('，')}';
+    }
+
+    state = state.copyWith(
+      providers: nextProviders,
+      activeModel: activeChanged ? nextActive : null,
+      clearActiveModel: shouldClearActive,
+      probeStatusMessage: statusMessage,
+    );
+
+    if (activeChanged) {
+      _db?.setKv('active_model_spec', nextActive?.piModelSpec ?? '');
+    }
+    _persistProvidersMeta();
   }
 
   void addCustomProvider({
@@ -1017,10 +1276,10 @@ class AppStateNotifier extends Notifier<AppState> {
       clearProbeStatusMessage: true,
     );
 
-    if (apiKey.trim().isNotEmpty) {
-      ref.read(secureKeyStoreProvider).writeApiKey(id, apiKey.trim());
-    }
-    _persistProvidersMeta();
+    final keyWrite = apiKey.trim().isNotEmpty
+        ? ref.read(secureKeyStoreProvider).writeApiKey(id, apiKey.trim())
+        : null;
+    _persistProvidersMeta(pendingWrite: keyWrite);
   }
 
   void removeProvider(String providerId) {
@@ -1076,15 +1335,14 @@ class AppStateNotifier extends Notifier<AppState> {
       _db?.setKv('title_model_key', '');
     }
 
-    ref.read(secureKeyStoreProvider).writeApiKey(providerId, '');
-    _persistProvidersMeta();
+    final keyWrite = ref.read(secureKeyStoreProvider).writeApiKey(providerId, '');
+    _persistProvidersMeta(pendingWrite: keyWrite);
   }
 
   void removeCustomProvider(String providerId) => removeProvider(providerId);
 
-  void _persistProvidersMeta() {
+  void _persistProvidersMeta({Future<void>? pendingWrite}) {
     final db = _db;
-    if (db == null) return;
     final meta = <String, dynamic>{
       for (final p in state.providers)
         if (!p.isCustom)
@@ -1105,7 +1363,6 @@ class AppStateNotifier extends Notifier<AppState> {
             ],
           },
     };
-    db.setKv('providers_meta', jsonEncode(meta));
 
     final customList = [
       for (final p in state.providers)
@@ -1132,7 +1389,20 @@ class AppStateNotifier extends Notifier<AppState> {
             ],
           },
     ];
-    db.setKv('custom_providers', jsonEncode(customList));
+
+    unawaited(() async {
+      if (pendingWrite != null) {
+        await pendingWrite;
+      }
+      if (db != null) {
+        await db.setKv('providers_meta', jsonEncode(meta));
+        await db.setKv('custom_providers', jsonEncode(customList));
+      }
+      await ref.read(settingsWindowServiceProvider).broadcastSync(
+            topic: 'providers',
+            debounce: true,
+          );
+    }());
   }
 
   String addProviderModel(
@@ -1310,12 +1580,21 @@ class AppStateNotifier extends Notifier<AppState> {
   }
 
   void toggleMcpServer(String id) {
-    state = state.copyWith(
-      mcpServers: [
-        for (final s in state.mcpServers)
-          if (s.id == id) s.copyWith(enabled: !s.enabled) else s,
-      ],
-    );
+    final nextServers = [
+      for (final s in state.mcpServers)
+        if (s.id == id) s.copyWith(enabled: !s.enabled) else s,
+    ];
+    state = state.copyWith(mcpServers: nextServers);
+    final enabledIds = [
+      for (final s in nextServers)
+        if (s.enabled) s.id,
+    ];
+    unawaited(() async {
+      await _db?.setKv('mcp_servers_enabled', jsonEncode(enabledIds));
+      await ref
+          .read(settingsWindowServiceProvider)
+          .broadcastSync(topic: 'mcp');
+    }());
   }
 
   void toggleAutoApproveTools() {
@@ -1324,7 +1603,12 @@ class AppStateNotifier extends Notifier<AppState> {
 
   void setAutoGenerateTitle(bool enabled) {
     state = state.copyWith(autoGenerateTitle: enabled);
-    _db?.setKv('auto_generate_title', enabled ? 'true' : 'false');
+    unawaited(() async {
+      await _db?.setKv('auto_generate_title', enabled ? 'true' : 'false');
+      await ref
+          .read(settingsWindowServiceProvider)
+          .broadcastSync(topic: 'general');
+    }());
   }
 
   void setTitleModelKey(String? modelKey) {
@@ -1334,12 +1618,22 @@ class AppStateNotifier extends Notifier<AppState> {
       titleModelKey: normalized,
       clearTitleModelKey: normalized == null,
     );
-    _db?.setKv('title_model_key', normalized ?? '');
+    unawaited(() async {
+      await _db?.setKv('title_model_key', normalized ?? '');
+      await ref
+          .read(settingsWindowServiceProvider)
+          .broadcastSync(topic: 'general');
+    }());
   }
 
   void setTitleGenerationTiming(TitleGenerationTiming timing) {
     state = state.copyWith(titleGenerationTiming: timing);
-    _db?.setKv('title_generation_timing', timing.name);
+    unawaited(() async {
+      await _db?.setKv('title_generation_timing', timing.name);
+      await ref
+          .read(settingsWindowServiceProvider)
+          .broadcastSync(topic: 'general');
+    }());
   }
 
   static bool shouldTriggerTitleGeneration({
