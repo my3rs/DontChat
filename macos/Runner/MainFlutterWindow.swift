@@ -3,7 +3,21 @@ import FlutterMacOS
 
 class MainFlutterWindow: NSWindow {
   override func awakeFromNib() {
+    // 禁用系统级窗口状态恢复，避免 macOS 在启动后用历史状态覆盖 Flutter 侧恢复的窗口尺寸
+    self.isRestorable = false
     let flutterViewController = FlutterViewController()
+    flutterViewController.mouseTrackingMode = .inActiveApp
+    let initialBg = SettingsWindowManager.resolvedCanvasColor(dark: nil)
+    flutterViewController.backgroundColor = initialBg
+
+    // 直接使用 macOS 原生无标题栏与纯不透明画布配置，避免第三方毛玻璃插件引入
+    // NSVisualEffectView(.behindWindow) 与透明 Metal 图层带来的每帧全屏合成开销
+    self.styleMask.insert(.fullSizeContentView)
+    self.titlebarAppearsTransparent = true
+    self.titleVisibility = .hidden
+    self.isOpaque = true
+    self.backgroundColor = initialBg
+
     let windowFrame = self.frame
     self.contentViewController = flutterViewController
     self.setFrame(windowFrame, display: true)
@@ -13,7 +27,8 @@ class MainFlutterWindow: NSWindow {
     // 绑定基于独立 FlutterEngine 的原生 macOS 设置窗口管理器
     let manager = SettingsWindowManager(
       mainEngine: flutterViewController.engine,
-      mainWindow: self
+      mainWindow: self,
+      mainViewController: flutterViewController
     )
     if let appDelegate = NSApp.delegate as? AppDelegate {
       appDelegate.settingsWindowManager = manager
@@ -30,6 +45,7 @@ final class SettingsWindowManager: NSObject, NSWindowDelegate {
 
   private weak var mainEngine: FlutterEngine?
   private weak var mainWindow: NSWindow?
+  private weak var mainViewController: FlutterViewController?
   private var mainChannel: FlutterMethodChannel?
 
   private var settingsEngine: FlutterEngine?
@@ -42,9 +58,14 @@ final class SettingsWindowManager: NSObject, NSWindowDelegate {
   private var latestPiStatusPayload: [String: Any]?
   private var isShuttingDown = false
 
-  init(mainEngine: FlutterEngine, mainWindow: NSWindow) {
+  init(
+    mainEngine: FlutterEngine,
+    mainWindow: NSWindow,
+    mainViewController: FlutterViewController? = nil
+  ) {
     self.mainEngine = mainEngine
     self.mainWindow = mainWindow
+    self.mainViewController = mainViewController
     super.init()
 
     let channel = FlutterMethodChannel(
@@ -120,6 +141,7 @@ final class SettingsWindowManager: NSObject, NSWindowDelegate {
       if let args = call.arguments as? [String: Any],
          let dark = args["dark"] as? Bool {
         isDarkAppearance = dark
+        applyMainWindowAppearance(dark: dark)
         applyAppearance(to: settingsWindow, dark: dark)
       }
       result(nil)
@@ -171,8 +193,8 @@ final class SettingsWindowManager: NSObject, NSWindowDelegate {
       if let args = call.arguments as? [String: Any],
          let dark = args["dark"] as? Bool {
         isDarkAppearance = dark
+        applyMainWindowAppearance(dark: dark)
         applyAppearance(to: settingsWindow, dark: dark)
-        mainWindow?.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
       }
       result(nil)
     case "broadcastSettingsSync":
@@ -226,7 +248,7 @@ final class SettingsWindowManager: NSObject, NSWindowDelegate {
 
     let vc = FlutterViewController(engine: engine, nibName: nil, bundle: nil)
     vc.mouseTrackingMode = .inActiveApp
-    vc.backgroundColor = resolvedCanvasColor(dark: isDarkAppearance)
+    vc.backgroundColor = Self.resolvedCanvasColor(dark: isDarkAppearance)
 
     let visibleFrame = NSScreen.main?.visibleFrame
     let maxW = visibleFrame.map { max(860.0, $0.width - 80.0) } ?? 1060.0
@@ -259,7 +281,7 @@ final class SettingsWindowManager: NSObject, NSWindowDelegate {
     if let dark = isDarkAppearance {
       applyAppearance(to: window, dark: dark)
     } else {
-      window.backgroundColor = resolvedCanvasColor(dark: nil)
+      window.backgroundColor = Self.resolvedCanvasColor(dark: nil)
     }
 
     self.settingsEngine = engine
@@ -298,15 +320,23 @@ final class SettingsWindowManager: NSObject, NSWindowDelegate {
     return NSPoint(x: 200, y: 200)
   }
 
+  private func applyMainWindowAppearance(dark: Bool) {
+    guard let window = mainWindow else { return }
+    window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    let bg = Self.resolvedCanvasColor(dark: dark)
+    window.backgroundColor = bg
+    mainViewController?.backgroundColor = bg
+  }
+
   private func applyAppearance(to window: NSWindow?, dark: Bool) {
     guard let window = window else { return }
     window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-    let bg = resolvedCanvasColor(dark: dark)
+    let bg = Self.resolvedCanvasColor(dark: dark)
     window.backgroundColor = bg
     settingsViewController?.backgroundColor = bg
   }
 
-  private func resolvedCanvasColor(dark: Bool?) -> NSColor {
+  static func resolvedCanvasColor(dark: Bool?) -> NSColor {
     let effectiveDark: Bool
     if let dark {
       effectiveDark = dark

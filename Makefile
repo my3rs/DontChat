@@ -1,9 +1,9 @@
-# DontChat macOS 构建与开发任务配置
+# Praxis macOS 构建与开发任务配置
 
 .DEFAULT_GOAL := help
 
 # 基础配置（均可在命令行通过参数覆盖，例如：make install INSTALL_DIR="$HOME/Applications"）
-APP_NAME     ?= DontChat
+APP_NAME     ?= Praxis
 PRODUCT_NAME ?= dontchat
 FLUTTER      ?= flutter
 INSTALL_DIR  ?= /Applications
@@ -17,7 +17,7 @@ PI_BIN       := assets/bin/macos/pi
 
 # 显示常用命令说明
 help:
-	@echo "DontChat 可用命令："
+	@echo "Praxis 可用命令："
 	@echo "  make dev      启动 macOS 本地开发模式（支持热重载）"
 	@echo "  make build    构建 macOS Release 应用"
 	@echo "  make install  构建 Release 版本、安装到 $(INSTALL_APP) 并启动运行"

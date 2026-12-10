@@ -8,7 +8,7 @@
 PRODUCT_NAME = dontchat
 
 // The application's bundle identifier
-PRODUCT_BUNDLE_IDENTIFIER = com.dontchat.dontchat
+PRODUCT_BUNDLE_IDENTIFIER = com.praxis.praxis
 
 // The copyright displayed in application information
-PRODUCT_COPYRIGHT = Copyright © 2026 com.dontchat. All rights reserved.
+PRODUCT_COPYRIGHT = Copyright © 2026 Praxis. All rights reserved.

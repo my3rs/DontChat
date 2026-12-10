@@ -44,7 +44,6 @@ dependencies:
   path_provider: ^2.1.6
   path: ^1.9.1
   window_manager: ^0.7.2
-  macos_window_utils: ^1.9.1
   flutter_markdown_plus: ^1.0.12
   markdown: ^7.3.1
   sqflite_common_ffi: ^2.4.7
