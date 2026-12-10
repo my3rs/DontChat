@@ -117,6 +117,93 @@ class ModelInfo {
       );
 }
 
+/// 供应商接口协议格式。
+enum ProviderApiFormat {
+  openaiCompatible,
+  anthropic,
+  googleGemini;
+
+  /// Pi `models.json` 所需的 `api` 协议标识。
+  String get piApiProtocol => switch (this) {
+        ProviderApiFormat.openaiCompatible => 'openai-completions',
+        ProviderApiFormat.anthropic => 'anthropic-messages',
+        ProviderApiFormat.googleGemini => 'google-generative-ai',
+      };
+
+  /// 界面展示名称。
+  String get label => switch (this) {
+        ProviderApiFormat.openaiCompatible => 'OpenAI 兼容',
+        ProviderApiFormat.anthropic => 'Anthropic',
+        ProviderApiFormat.googleGemini => 'Google Gemini',
+      };
+
+  /// 添加菜单中的副标题说明。
+  String get menuSubtitle => switch (this) {
+        ProviderApiFormat.openaiCompatible => '支持 OpenAI、DeepSeek、Ollama 等',
+        ProviderApiFormat.anthropic => 'Claude Messages 原生格式',
+        ProviderApiFormat.googleGemini => 'Gemini 官方及原生代理格式',
+      };
+
+  /// 自动预填的官方默认 Base URL。
+  String get defaultBaseUrl => switch (this) {
+        ProviderApiFormat.openaiCompatible => 'https://api.openai.com/v1',
+        ProviderApiFormat.anthropic => 'https://api.anthropic.com/v1',
+        ProviderApiFormat.googleGemini =>
+          'https://generativelanguage.googleapis.com/v1beta',
+      };
+
+  /// 默认关联的环境变量名称。
+  String get defaultApiKeyEnvVar => switch (this) {
+        ProviderApiFormat.openaiCompatible => 'OPENAI_API_KEY',
+        ProviderApiFormat.anthropic => 'ANTHROPIC_API_KEY',
+        ProviderApiFormat.googleGemini => 'GEMINI_API_KEY',
+      };
+
+  /// 供应商名称输入框占位提示。
+  String get nameHint => switch (this) {
+        ProviderApiFormat.openaiCompatible => '例如：OpenAI / DeepSeek / Ollama',
+        ProviderApiFormat.anthropic => '例如：Anthropic / Claude',
+        ProviderApiFormat.googleGemini => '例如：Google Gemini',
+      };
+
+  /// API Key 输入框占位提示。
+  String get apiKeyHint => switch (this) {
+        ProviderApiFormat.openaiCompatible => 'sk-...',
+        ProviderApiFormat.anthropic => 'sk-ant-...',
+        ProviderApiFormat.googleGemini => 'AIza...',
+      };
+
+  /// 默认模型 ID 输入框占位提示。
+  String get defaultModelHint => switch (this) {
+        ProviderApiFormat.openaiCompatible => '可选，留空可在添加后拉取模型列表',
+        ProviderApiFormat.anthropic => '可选，留空可在添加后拉取模型列表',
+        ProviderApiFormat.googleGemini => '可选，留空可在添加后拉取模型列表',
+      };
+
+  /// 默认供应商描述文案。
+  String get defaultDescription => '$label接口';
+
+  /// 从持久化字符串或历史内置供应商 ID 解析协议格式。
+  static ProviderApiFormat fromName(
+    String? value, {
+    String? legacyProviderId,
+    ProviderApiFormat fallback = ProviderApiFormat.openaiCompatible,
+  }) {
+    if (value != null && value.isNotEmpty) {
+      for (final item in ProviderApiFormat.values) {
+        if (item.name == value || item.piApiProtocol == value) {
+          return item;
+        }
+      }
+    }
+    return switch (legacyProviderId) {
+      'anthropic' => ProviderApiFormat.anthropic,
+      'google' => ProviderApiFormat.googleGemini,
+      _ => fallback,
+    };
+  }
+}
+
 class ProviderConfig {
   const ProviderConfig({
     required this.id,
@@ -125,6 +212,7 @@ class ProviderConfig {
     required this.badgeText,
     required this.baseUrl,
     required this.apiKeyEnvVar,
+    this.apiFormat = ProviderApiFormat.openaiCompatible,
     this.apiKey = '',
     this.enabled = true,
     this.isLocal = false,
@@ -139,6 +227,7 @@ class ProviderConfig {
   final String badgeText;
   final String baseUrl;
   final String apiKeyEnvVar;
+  final ProviderApiFormat apiFormat;
   final String apiKey;
   final bool enabled;
   final bool isLocal;
@@ -148,8 +237,11 @@ class ProviderConfig {
 
   ProviderConfig copyWith({
     String? name,
+    String? description,
     String? badgeText,
     String? baseUrl,
+    String? apiKeyEnvVar,
+    ProviderApiFormat? apiFormat,
     String? apiKey,
     bool? enabled,
     int? latencyMs,
@@ -158,10 +250,11 @@ class ProviderConfig {
     return ProviderConfig(
       id: id,
       name: name ?? this.name,
-      description: description,
+      description: description ?? this.description,
       badgeText: badgeText ?? this.badgeText,
       baseUrl: baseUrl ?? this.baseUrl,
-      apiKeyEnvVar: apiKeyEnvVar,
+      apiKeyEnvVar: apiKeyEnvVar ?? this.apiKeyEnvVar,
+      apiFormat: apiFormat ?? this.apiFormat,
       apiKey: apiKey ?? this.apiKey,
       enabled: enabled ?? this.enabled,
       isLocal: isLocal,

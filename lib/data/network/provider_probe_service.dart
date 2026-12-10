@@ -28,40 +28,45 @@ class ProviderProbeService {
 
   final Dio _dio;
 
-  Future<ProviderProbeResult> pingProvider(ProviderConfig provider) async {
-    final base = _trimSlash(provider.baseUrl);
-    final sw = Stopwatch()..start();
-
-    try {
-      final Response<dynamic> res;
-      if (provider.id == 'anthropic') {
-        res = await _dio.get<dynamic>(
+  /// 按供应商所选协议格式请求 `/models` 端点（连通性检测与模型列表拉取共用）。
+  Future<Response<dynamic>> _requestModelsEndpoint(
+    ProviderConfig provider,
+    String base,
+  ) {
+    final key = provider.apiKey.trim();
+    return switch (provider.apiFormat) {
+      ProviderApiFormat.anthropic => _dio.get<dynamic>(
           '$base/models',
           options: Options(
             headers: {
-              if (provider.apiKey.isNotEmpty) 'x-api-key': provider.apiKey,
+              if (key.isNotEmpty) 'x-api-key': key,
               'anthropic-version': '2023-06-01',
             },
           ),
-        );
-      } else if (provider.id == 'google') {
-        res = await _dio.get<dynamic>(
+        ),
+      ProviderApiFormat.googleGemini => _dio.get<dynamic>(
           '$base/models',
           queryParameters: {
-            if (provider.apiKey.isNotEmpty) 'key': provider.apiKey,
+            if (key.isNotEmpty) 'key': key,
           },
-        );
-      } else {
-        res = await _dio.get<dynamic>(
+        ),
+      ProviderApiFormat.openaiCompatible => _dio.get<dynamic>(
           '$base/models',
           options: Options(
             headers: {
-              if (provider.apiKey.isNotEmpty)
-                'Authorization': 'Bearer ${provider.apiKey}',
+              if (key.isNotEmpty) 'Authorization': 'Bearer $key',
             },
           ),
-        );
-      }
+        ),
+    };
+  }
+
+  Future<ProviderProbeResult> pingProvider(ProviderConfig provider) async {
+    final base = _trimSlash(provider.baseUrl.trim());
+    final sw = Stopwatch()..start();
+
+    try {
+      final res = await _requestModelsEndpoint(provider, base);
 
       sw.stop();
       final code = res.statusCode ?? 0;
@@ -95,37 +100,8 @@ class ProviderProbeService {
   }
 
   Future<List<ModelInfo>> fetchModels(ProviderConfig provider) async {
-    final base = _trimSlash(provider.baseUrl);
-    final Response<dynamic> res;
-
-    if (provider.id == 'anthropic') {
-      res = await _dio.get<dynamic>(
-        '$base/models',
-        options: Options(
-          headers: {
-            if (provider.apiKey.isNotEmpty) 'x-api-key': provider.apiKey,
-            'anthropic-version': '2023-06-01',
-          },
-        ),
-      );
-    } else if (provider.id == 'google') {
-      res = await _dio.get<dynamic>(
-        '$base/models',
-        queryParameters: {
-          if (provider.apiKey.isNotEmpty) 'key': provider.apiKey,
-        },
-      );
-    } else {
-      res = await _dio.get<dynamic>(
-        '$base/models',
-        options: Options(
-          headers: {
-            if (provider.apiKey.isNotEmpty)
-              'Authorization': 'Bearer ${provider.apiKey}',
-          },
-        ),
-      );
-    }
+    final base = _trimSlash(provider.baseUrl.trim());
+    final res = await _requestModelsEndpoint(provider, base);
 
     if ((res.statusCode ?? 0) < 200 || (res.statusCode ?? 0) >= 300) {
       throw Exception('HTTP ${res.statusCode}');

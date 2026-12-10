@@ -173,11 +173,8 @@ class PiRuntimeService {
         // Pi requires a non-empty apiKey value for custom providers (even local Ollama).
         providerEnv[envVarName] = keyVal.isNotEmpty ? keyVal : 'no-key-required';
 
-        final apiProtocol = switch (provider.id) {
-          'anthropic' => 'anthropic-messages',
-          'google' => 'google-generative-ai',
-          _ => 'openai-completions',
-        };
+        // 按供应商所选协议格式写入 Pi models.json，不再依赖硬编码供应商 ID
+        final apiProtocol = provider.apiFormat.piApiProtocol;
 
         final validModels = [
           for (final m in provider.models)

@@ -77,14 +77,15 @@ class TitleGenerationService {
     );
 
     try {
-      final String? raw;
-      if (provider.id == 'anthropic') {
-        raw = await _callAnthropic(base, provider, model.id, userPrompt);
-      } else if (provider.id == 'google') {
-        raw = await _callGemini(base, provider, model.id, userPrompt);
-      } else {
-        raw = await _callOpenAiCompatible(base, provider, model.id, userPrompt);
-      }
+      // 按供应商配置的协议格式分发标题生成请求
+      final raw = await switch (provider.apiFormat) {
+        ProviderApiFormat.anthropic =>
+          _callAnthropic(base, provider, model.id, userPrompt),
+        ProviderApiFormat.googleGemini =>
+          _callGemini(base, provider, model.id, userPrompt),
+        ProviderApiFormat.openaiCompatible =>
+          _callOpenAiCompatible(base, provider, model.id, userPrompt),
+      };
       if (raw == null) return null;
       return sanitizeTitle(raw);
     } catch (_) {
