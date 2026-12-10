@@ -1,5 +1,8 @@
 platform :osx, '12.0'
 
+# 屏蔽第三方 Pod 的编译警告，避免 xcodebuild -quiet 误报 SwiftCompile 伪错误
+inhibit_all_warnings!
+
 # CocoaPods analytics sends network stats synchronously affecting flutter build latency.
 ENV['COCOAPODS_DISABLE_STATS'] = 'true'
 
