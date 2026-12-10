@@ -1,20 +1,17 @@
-import 'dart:io';
-
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:window_manager/window_manager.dart';
 
 import '../../core/theme/dontchat_colors.dart';
 import '../../core/theme/dontchat_theme.dart';
-import '../../core/widgets/bento_pill_segment_bar.dart';
 import '../../core/widgets/m3e_widgets.dart';
+import '../../core/widgets/window_drag_area.dart';
 import '../../models/chat_models.dart';
 import '../../state/app_state.dart';
 import '../command_palette/command_palette_dialog.dart';
 
-class SidebarView extends ConsumerWidget {
+class SidebarView extends ConsumerStatefulWidget {
   const SidebarView({
     super.key,
     this.forceCollapsed = false,
@@ -27,19 +24,46 @@ class SidebarView extends ConsumerWidget {
   final bool animateWidth;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<SidebarView> createState() => _SidebarViewState();
+}
+
+class _SidebarViewState extends ConsumerState<SidebarView> {
+  /// 控制左侧搜索栏显隐，默认收起
+  bool _searchVisible = false;
+
+  void _closeSearch(AppStateNotifier notifier) {
+    if (_searchVisible) {
+      setState(() => _searchVisible = false);
+    }
+    if (ref.read(appStateProvider).searchQuery.isNotEmpty) {
+      notifier.setSearchQuery('');
+    }
+  }
+
+  void _toggleSearch(AppStateNotifier notifier, bool isVisible) {
+    if (isVisible) {
+      _closeSearch(notifier);
+    } else {
+      setState(() => _searchVisible = true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final dc = context.dc;
     final state = ref.watch(appStateProvider);
     final notifier = ref.read(appStateProvider.notifier);
-    final collapsed = forceCollapsed || state.sidebarCollapsed;
+    final collapsed = widget.forceCollapsed || state.sidebarCollapsed;
     final targetWidth = collapsed
         ? DontChatTokens.sidebarCollapsedWidth
-        : (expandedWidth ?? DontChatTokens.sidebarExpandedWidth);
+        : (widget.expandedWidth ?? DontChatTokens.sidebarExpandedWidth);
 
     final isSettingsOpen = state.mainViewMode == MainViewMode.settings;
+    final showSearchBar =
+        !collapsed && (_searchVisible || state.searchQuery.isNotEmpty);
 
     void handleToggleCollapse() {
-      if (forceCollapsed) {
+      if (widget.forceCollapsed) {
         notifier.closeArtifactPanel();
         if (state.sidebarCollapsed) {
           notifier.toggleSidebar();
@@ -50,7 +74,7 @@ class SidebarView extends ConsumerWidget {
     }
 
     return AnimatedContainer(
-      duration: animateWidth
+      duration: widget.animateWidth
           ? DontChatTokens.duration(context, DontChatTokens.normalDuration)
           : Duration.zero,
       curve: DontChatTokens.easeOut,
@@ -68,32 +92,31 @@ class SidebarView extends ConsumerWidget {
             children: [
               _SidebarTopBar(
                 collapsed: collapsed,
+                searchActive: showSearchBar,
                 onNewChat: notifier.createNewThread,
+                onToggleSearch: () => _toggleSearch(notifier, showSearchBar),
                 onToggleCollapse: handleToggleCollapse,
               ),
-              if (!collapsed) ...[
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(10, 2, 10, 8),
-                  child: _SidebarSearchInput(
-                    value: state.searchQuery,
-                    onChanged: notifier.setSearchQuery,
-                    onTapKbd: () => showCommandPalette(context),
-                  ),
+              AnimatedSize(
+                duration: DontChatTokens.duration(
+                  context,
+                  DontChatTokens.fastDuration,
                 ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
-                  child: BentoPillSegmentBar<ThreadFilter>(
-                    inSidebar: true,
-                    selected: state.threadFilter,
-                    onChanged: notifier.setThreadFilter,
-                    items: const [
-                      (ThreadFilter.all, '全部'),
-                      (ThreadFilter.favorited, '收藏'),
-                      (ThreadFilter.agent, '助手'),
-                    ],
-                  ),
-                ),
-              ],
+                curve: DontChatTokens.easeOut,
+                alignment: Alignment.topCenter,
+                child: showSearchBar
+                    ? Padding(
+                        padding: const EdgeInsets.fromLTRB(10, 2, 10, 8),
+                        child: _SidebarSearchInput(
+                          value: state.searchQuery,
+                          autofocus: _searchVisible,
+                          onChanged: notifier.setSearchQuery,
+                          onTapKbd: () => showCommandPalette(context),
+                          onEscape: () => _closeSearch(notifier),
+                        ),
+                      )
+                    : const SizedBox.shrink(),
+              ),
               Expanded(
                 child: _ThreadList(
                   threads: state.filteredThreads,
@@ -123,12 +146,16 @@ class SidebarView extends ConsumerWidget {
 class _SidebarTopBar extends StatelessWidget {
   const _SidebarTopBar({
     required this.collapsed,
+    required this.searchActive,
     required this.onNewChat,
+    required this.onToggleSearch,
     required this.onToggleCollapse,
   });
 
   final bool collapsed;
+  final bool searchActive;
   final VoidCallback onNewChat;
+  final VoidCallback onToggleSearch;
   final VoidCallback onToggleCollapse;
 
   @override
@@ -141,7 +168,7 @@ class _SidebarTopBar extends StatelessWidget {
           const SizedBox(
             height: 40,
             width: double.infinity,
-            child: _SidebarWindowDragArea(),
+            child: WindowDragArea(),
           ),
           M3eIconButton(
             icon: LucideIcons.panelLeft,
@@ -169,73 +196,53 @@ class _SidebarTopBar extends StatelessWidget {
 
     return SizedBox(
       height: 54,
-      child: Padding(
-        padding: const EdgeInsets.only(left: 78, right: 10),
-        child: Row(
-          children: [
-            const Expanded(
-              child: SizedBox(
-                height: 54,
-                child: _SidebarWindowDragArea(),
+      child: Stack(
+        children: [
+          const Positioned.fill(
+            child: WindowDragArea(),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(left: 78, right: 10),
+            child: Center(
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  M3eIconButton(
+                    icon: LucideIcons.plus,
+                    tooltip: '新建对话 (⌘N)',
+                    size: 30,
+                    iconSize: 16,
+                    restRadius: DontChatTokens.radiusSm,
+                    hoverBackgroundColor: dc.sidebarHover,
+                    onPressed: onNewChat,
+                  ),
+                  const SizedBox(width: 2),
+                  M3eIconButton(
+                    icon: LucideIcons.search,
+                    tooltip: searchActive ? '隐藏搜索' : '搜索会话',
+                    size: 30,
+                    iconSize: 16,
+                    restRadius: DontChatTokens.radiusSm,
+                    selected: searchActive,
+                    hoverBackgroundColor: dc.sidebarHover,
+                    onPressed: onToggleSearch,
+                  ),
+                  const SizedBox(width: 2),
+                  M3eIconButton(
+                    icon: LucideIcons.panelLeft,
+                    tooltip: '收起侧边栏',
+                    size: 30,
+                    iconSize: 16,
+                    restRadius: DontChatTokens.radiusSm,
+                    hoverBackgroundColor: dc.sidebarHover,
+                    onPressed: onToggleCollapse,
+                  ),
+                ],
               ),
             ),
-            M3eIconButton(
-              icon: LucideIcons.plus,
-              tooltip: '新建对话 (⌘N)',
-              size: 30,
-              iconSize: 16,
-              restRadius: DontChatTokens.radiusSm,
-              hoverBackgroundColor: dc.sidebarHover,
-              onPressed: onNewChat,
-            ),
-            const SizedBox(width: 2),
-            M3eIconButton(
-              icon: LucideIcons.panelLeft,
-              tooltip: '收起侧边栏',
-              size: 30,
-              iconSize: 16,
-              restRadius: DontChatTokens.radiusSm,
-              hoverBackgroundColor: dc.sidebarHover,
-              onPressed: onToggleCollapse,
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
-    );
-  }
-}
-
-class _SidebarWindowDragArea extends StatelessWidget {
-  const _SidebarWindowDragArea();
-
-  void _startDrag() {
-    if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
-      try {
-        WindowManager.instance.getCurrent()?.startDragging();
-      } catch (_) {}
-    }
-  }
-
-  void _toggleMaximize() {
-    if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
-      try {
-        final window = WindowManager.instance.getCurrent();
-        if (window == null) return;
-        if (window.isMaximized) {
-          window.unmaximize();
-        } else {
-          window.maximize();
-        }
-      } catch (_) {}
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.translucent,
-      onPanStart: (_) => _startDrag(),
-      onDoubleTap: _toggleMaximize,
     );
   }
 }
@@ -245,11 +252,15 @@ class _SidebarSearchInput extends StatefulWidget {
     required this.value,
     required this.onChanged,
     required this.onTapKbd,
+    this.autofocus = false,
+    this.onEscape,
   });
 
   final String value;
   final ValueChanged<String> onChanged;
   final VoidCallback onTapKbd;
+  final bool autofocus;
+  final VoidCallback? onEscape;
 
   @override
   State<_SidebarSearchInput> createState() => _SidebarSearchInputState();
@@ -257,13 +268,23 @@ class _SidebarSearchInput extends StatefulWidget {
 
 class _SidebarSearchInputState extends State<_SidebarSearchInput> {
   late final TextEditingController _controller;
-  final _focusNode = FocusNode();
+  late final FocusNode _focusNode;
   bool _focused = false;
 
   @override
   void initState() {
     super.initState();
     _controller = TextEditingController(text: widget.value);
+    _focusNode = FocusNode(
+      onKeyEvent: (_, event) {
+        if (event is KeyDownEvent &&
+            event.logicalKey == LogicalKeyboardKey.escape) {
+          widget.onEscape?.call();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+    );
     _focusNode.addListener(() {
       if (mounted) setState(() => _focused = _focusNode.hasFocus);
     });
@@ -313,6 +334,7 @@ class _SidebarSearchInputState extends State<_SidebarSearchInput> {
             child: TextField(
               controller: _controller,
               focusNode: _focusNode,
+              autofocus: widget.autofocus,
               onChanged: widget.onChanged,
               style: TextStyle(fontSize: 13, color: dc.textPrimary),
               decoration: InputDecoration(
@@ -437,11 +459,15 @@ class _ThreadList extends StatelessWidget {
 
     final now = DateTime.now();
     final yesterday = now.subtract(const Duration(days: 1));
+    final favoritedThreads = <ConversationThread>[];
     final todayThreads = <ConversationThread>[];
     final yesterdayThreads = <ConversationThread>[];
     final earlierThreads = <ConversationThread>[];
+    // 置顶会话排在最前，其余会话按更新时间归入「今天 / 昨天 / 更早」分组
     for (final t in threads) {
-      if (t.updatedAt.year == now.year &&
+      if (t.favorited) {
+        favoritedThreads.add(t);
+      } else if (t.updatedAt.year == now.year &&
           t.updatedAt.month == now.month &&
           t.updatedAt.day == now.day) {
         todayThreads.add(t);
@@ -457,50 +483,35 @@ class _ThreadList extends StatelessWidget {
     return ListView(
       padding: const EdgeInsets.fromLTRB(8, 2, 8, 10),
       children: [
-        if (todayThreads.isNotEmpty) ...[
-          if (!collapsed) _groupLabel(context, '今天'),
-          for (final t in todayThreads)
-            _ThreadItemTile(
-              thread: t,
-              selected: activeId.isNotEmpty && t.id == activeId,
-              collapsed: collapsed,
-              canDelete: canDelete,
-              onTap: () => onSelect(t.id),
-              onToggleFavorite: () => onToggleFavorite(t.id),
-              onBranch: () => onBranch(t.id),
-              onDelete: () => onDelete(t.id),
-            ),
-        ],
-        if (yesterdayThreads.isNotEmpty) ...[
-          if (!collapsed) _groupLabel(context, '昨天'),
-          for (final t in yesterdayThreads)
-            _ThreadItemTile(
-              thread: t,
-              selected: activeId.isNotEmpty && t.id == activeId,
-              collapsed: collapsed,
-              canDelete: canDelete,
-              onTap: () => onSelect(t.id),
-              onToggleFavorite: () => onToggleFavorite(t.id),
-              onBranch: () => onBranch(t.id),
-              onDelete: () => onDelete(t.id),
-            ),
-        ],
-        if (earlierThreads.isNotEmpty) ...[
-          if (!collapsed) _groupLabel(context, '更早'),
-          for (final t in earlierThreads)
-            _ThreadItemTile(
-              thread: t,
-              selected: activeId.isNotEmpty && t.id == activeId,
-              collapsed: collapsed,
-              canDelete: canDelete,
-              onTap: () => onSelect(t.id),
-              onToggleFavorite: () => onToggleFavorite(t.id),
-              onBranch: () => onBranch(t.id),
-              onDelete: () => onDelete(t.id),
-            ),
-        ],
+        ..._buildGroup(context, '置顶', favoritedThreads),
+        ..._buildGroup(context, '今天', todayThreads),
+        ..._buildGroup(context, '昨天', yesterdayThreads),
+        ..._buildGroup(context, '更早', earlierThreads),
       ],
     );
+  }
+
+  /// 渲染单个会话分组（折叠态下省略分组标题）
+  List<Widget> _buildGroup(
+    BuildContext context,
+    String label,
+    List<ConversationThread> items,
+  ) {
+    if (items.isEmpty) return const [];
+    return [
+      if (!collapsed) _groupLabel(context, label),
+      for (final t in items)
+        _ThreadItemTile(
+          thread: t,
+          selected: activeId.isNotEmpty && t.id == activeId,
+          collapsed: collapsed,
+          canDelete: canDelete,
+          onTap: () => onSelect(t.id),
+          onToggleFavorite: () => onToggleFavorite(t.id),
+          onBranch: () => onBranch(t.id),
+          onDelete: () => onDelete(t.id),
+        ),
+    ];
   }
 
   Widget _groupLabel(BuildContext context, String label) {
@@ -546,8 +557,15 @@ class _ThreadItemTile extends StatefulWidget {
 }
 
 class _ThreadItemTileState extends State<_ThreadItemTile> {
-  bool _hovered = false;
+  /// 局部驱动单行悬停高亮与右侧快捷按钮渐显，避免鼠标快速扫过会话列表时重建文字与按钮实例
+  final ValueNotifier<bool> _hovered = ValueNotifier<bool>(false);
   bool _focused = false;
+
+  @override
+  void dispose() {
+    _hovered.dispose();
+    super.dispose();
+  }
 
   /// 根据会话类型返回对应的轻量线性图标
   IconData _threadIcon() {
@@ -592,7 +610,7 @@ class _ThreadItemTileState extends State<_ThreadItemTile> {
               ),
               const SizedBox(width: 8),
               Text(
-                widget.thread.favorited ? '取消收藏' : '收藏会话',
+                widget.thread.favorited ? '取消置顶' : '置顶会话',
                 style: TextStyle(fontSize: 13, color: dc.textPrimary),
               ),
             ],
@@ -665,13 +683,83 @@ class _ThreadItemTileState extends State<_ThreadItemTile> {
   @override
   Widget build(BuildContext context) {
     final dc = context.dc;
-    final bg = widget.selected
-        ? dc.sidebarSelected
-        : (_hovered
-            ? dc.sidebarHover
-            : dc.sidebarHover.withValues(alpha: 0));
-
     final overlayBg = widget.selected ? dc.sidebarSelected : dc.sidebarHover;
+    final tileContent = widget.collapsed
+        ? Center(child: _buildIcon(dc))
+        : Row(
+            children: [
+              _buildIcon(dc),
+              const SizedBox(width: 9),
+              Expanded(
+                child: ExcludeSemantics(
+                  child: Text(
+                    widget.thread.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight:
+                          widget.selected ? FontWeight.w600 : FontWeight.w500,
+                      color: dc.textPrimary,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          );
+
+    final actionButtons = widget.collapsed
+        ? null
+        : Container(
+            padding: const EdgeInsets.only(left: 18, right: 2),
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.centerLeft,
+                end: Alignment.centerRight,
+                colors: [
+                  overlayBg.withValues(alpha: 0),
+                  overlayBg,
+                  overlayBg,
+                ],
+                stops: const [0.0, 0.3, 1.0],
+              ),
+              borderRadius: const BorderRadius.horizontal(
+                right: Radius.circular(DontChatTokens.radiusSm),
+              ),
+            ),
+            child: Center(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  M3eIconButton(
+                    icon: widget.thread.favorited
+                        ? LucideIcons.starOff
+                        : LucideIcons.star,
+                    tooltip: widget.thread.favorited ? '取消置顶' : '置顶会话',
+                    size: 26,
+                    iconSize: 13,
+                    color: widget.thread.favorited
+                        ? dc.accentFg
+                        : dc.textSecondary,
+                    hoverBackgroundColor: dc.cardBg,
+                    onPressed: widget.onToggleFavorite,
+                  ),
+                  if (widget.canDelete) ...[
+                    const SizedBox(width: 2),
+                    M3eIconButton(
+                      icon: LucideIcons.trash2,
+                      tooltip: '删除会话',
+                      size: 26,
+                      iconSize: 13,
+                      color: dc.dangerFg,
+                      hoverBackgroundColor: dc.cardBg,
+                      onPressed: widget.onDelete,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          );
 
     final tile = Semantics(
       container: true,
@@ -681,7 +769,7 @@ class _ThreadItemTileState extends State<_ThreadItemTile> {
       onTap: widget.onTap,
       child: FocusableActionDetector(
         mouseCursor: SystemMouseCursors.click,
-        onShowHoverHighlight: (v) => setState(() => _hovered = v),
+        onShowHoverHighlight: (v) => _hovered.value = v,
         onFocusChange: (v) => setState(() => _focused = v),
         shortcuts: const <ShortcutActivator, Intent>{
           SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
@@ -708,144 +796,80 @@ class _ThreadItemTileState extends State<_ThreadItemTile> {
               _showContextMenu(context, details.globalPosition),
           child: Container(
             margin: const EdgeInsets.only(bottom: 2),
-            child: Stack(
-              alignment: Alignment.centerLeft,
-              children: [
-                AnimatedContainer(
-                  duration: DontChatTokens.duration(
-                    context,
-                    DontChatTokens.fastDuration,
-                  ),
-                  height: 36,
-                  padding: widget.collapsed
-                      ? EdgeInsets.zero
-                      : const EdgeInsets.fromLTRB(12, 0, 10, 0),
-                  decoration: BoxDecoration(
-                    color: bg,
-                    borderRadius:
-                        BorderRadius.circular(DontChatTokens.radiusSm),
-                    border: _focused
-                        ? Border.all(color: dc.accent, width: 2)
-                        : null,
-                  ),
-                  child: widget.collapsed
-                      ? Center(child: _buildIcon(dc))
-                      : Row(
-                          children: [
-                            _buildIcon(dc),
-                            const SizedBox(width: 9),
-                            Expanded(
-                              child: ExcludeSemantics(
-                                child: Text(
-                                  widget.thread.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: widget.selected
-                                        ? FontWeight.w600
-                                        : FontWeight.w500,
-                                    color: dc.textPrimary,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                ),
-              if (!widget.collapsed)
-                Positioned(
-                  top: 0,
-                  bottom: 0,
-                  right: 6,
-                  child: IgnorePointer(
-                    ignoring: !_hovered,
-                    child: AnimatedOpacity(
+            child: ValueListenableBuilder<bool>(
+              valueListenable: _hovered,
+              builder: (context, hovered, _) {
+                final bg = widget.selected
+                    ? dc.sidebarSelected
+                    : (hovered
+                        ? dc.sidebarHover
+                        : dc.sidebarHover.withValues(alpha: 0));
+                return Stack(
+                  alignment: Alignment.centerLeft,
+                  children: [
+                    AnimatedContainer(
                       duration: DontChatTokens.duration(
                         context,
                         DontChatTokens.fastDuration,
                       ),
-                      opacity: _hovered ? 1 : 0,
-                      child: Container(
-                        padding: const EdgeInsets.only(left: 18, right: 2),
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.centerLeft,
-                            end: Alignment.centerRight,
-                            colors: [
-                              overlayBg.withValues(alpha: 0),
-                              overlayBg,
-                              overlayBg,
-                            ],
-                            stops: const [0.0, 0.3, 1.0],
-                          ),
-                          borderRadius: BorderRadius.horizontal(
-                            right: Radius.circular(DontChatTokens.radiusSm),
-                          ),
-                        ),
-                        child: Center(
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              M3eIconButton(
-                                icon: widget.thread.favorited
-                                    ? LucideIcons.starOff
-                                    : LucideIcons.star,
-                                tooltip: widget.thread.favorited
-                                    ? '取消收藏'
-                                    : '收藏会话',
-                                size: 26,
-                                iconSize: 13,
-                                color: widget.thread.favorited
-                                    ? dc.accentFg
-                                    : dc.textSecondary,
-                                hoverBackgroundColor: dc.cardBg,
-                                onPressed: widget.onToggleFavorite,
-                              ),
-                              if (widget.canDelete) ...[
-                                const SizedBox(width: 2),
-                                M3eIconButton(
-                                  icon: LucideIcons.trash2,
-                                  tooltip: '删除会话',
-                                  size: 26,
-                                  iconSize: 13,
-                                  color: dc.dangerFg,
-                                  hoverBackgroundColor: dc.cardBg,
-                                  onPressed: widget.onDelete,
-                                ),
-                              ],
-                            ],
+                      height: 36,
+                      padding: widget.collapsed
+                          ? EdgeInsets.zero
+                          : const EdgeInsets.fromLTRB(12, 0, 10, 0),
+                      decoration: BoxDecoration(
+                        color: bg,
+                        borderRadius:
+                            BorderRadius.circular(DontChatTokens.radiusSm),
+                        border: _focused
+                            ? Border.all(color: dc.accent, width: 2)
+                            : null,
+                      ),
+                      child: tileContent,
+                    ),
+                    if (actionButtons != null)
+                      Positioned(
+                        top: 0,
+                        bottom: 0,
+                        right: 6,
+                        child: IgnorePointer(
+                          ignoring: !hovered,
+                          child: AnimatedOpacity(
+                            duration: DontChatTokens.duration(
+                              context,
+                              DontChatTokens.fastDuration,
+                            ),
+                            opacity: hovered ? 1 : 0,
+                            child: actionButtons,
                           ),
                         ),
                       ),
+                    // 选中项左侧 3.5px 蓝色指示条
+                    AnimatedOpacity(
+                      duration: DontChatTokens.duration(
+                        context,
+                        DontChatTokens.fastDuration,
+                      ),
+                      opacity: widget.selected ? 1 : 0,
+                      child: AnimatedContainer(
+                        duration: DontChatTokens.duration(
+                          context,
+                          DontChatTokens.normalDuration,
+                        ),
+                        curve: DontChatTokens.easeSpring,
+                        width: 3.5,
+                        height: widget.selected ? 16 : 4,
+                        decoration: BoxDecoration(
+                          color: dc.accent,
+                          borderRadius:
+                              BorderRadius.circular(DontChatTokens.radius2xs),
+                        ),
+                      ),
                     ),
-                  ),
-                ),
-              // 选中项左侧 3.5px 蓝色指示条
-              AnimatedOpacity(
-                duration: DontChatTokens.duration(
-                  context,
-                  DontChatTokens.fastDuration,
-                ),
-                opacity: widget.selected ? 1 : 0,
-                child: AnimatedContainer(
-                  duration: DontChatTokens.duration(
-                    context,
-                    DontChatTokens.normalDuration,
-                  ),
-                  curve: DontChatTokens.easeSpring,
-                  width: 3.5,
-                  height: widget.selected ? 16 : 4,
-                  decoration: BoxDecoration(
-                    color: dc.accent,
-                    borderRadius:
-                        BorderRadius.circular(DontChatTokens.radius2xs),
-                  ),
-                ),
-              ),
-            ],
+                  ],
+                );
+              },
+            ),
           ),
-        ),
         ),
       ),
     );

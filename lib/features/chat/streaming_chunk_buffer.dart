@@ -1,4 +1,4 @@
-/// 表示一个流式释放的文本语义块及其释放时间戳。
+/// 表示一次流式释放的大段落文本块及其释放时间戳。
 class StreamingTextChunk {
   const StreamingTextChunk({
     required this.id,
@@ -11,26 +11,30 @@ class StreamingTextChunk {
   final Duration revealedAt;
 }
 
-/// 流式文本语义分块器（纯逻辑，无 Flutter 依赖，便于单元测试）。
+/// 大段攒批流式分块缓冲器（纯 Dart，便于单元测试）。
 ///
-/// 职责：
-/// - 接收外部持续追加的完整目标文本 [targetText]；
-/// - 按自然语义边界（词、短语、标点、换行）将新增文本切分为小块逐步释放，
-///   避免逐字闪烁或整行硬切；
-/// - 自适应积压长度：网络突发吐出大量文本时自动增大单块粒度，保持流畅且不滞后；
-/// - 保护 UTF-16 代理对（如 Emoji），绝不从字符中间截断。
+/// 核心原则：
+/// - 让文字“一大段一大段”安静浮现，绝不一行一行或频繁跳动；
+/// - 至少攒够 [minBlockChars]（如短标题自动与紧随其后的正文段落合并）；
+/// - 常规优先在完整段落（`\n\n`）或约 [targetBlockChars]（4~5 行）句末标点处整段放出；
+/// - 绝不截断英文单词与 UTF-16 代理对。
 class StreamingChunkBuffer {
   StreamingChunkBuffer({
     String initialText = '',
-    this.minChunkChars = 4,
-    this.normalChunkChars = 10,
-    this.maxChunkChars = 40,
+    this.minBlockChars = 80,
+    this.targetBlockChars = 150,
+    this.maxBlockChars = 320,
   })  : _targetText = initialText,
         _revealedLength = initialText.length;
 
-  final int minChunkChars;
-  final int normalChunkChars;
-  final int maxChunkChars;
+  /// 单次常规释放尽量攒够的最小字符数，防止单独吐出一行短标题或碎句。
+  final int minBlockChars;
+
+  /// 常规一大段的理想字符数（约 4~5 行正文 / 多条完整列表项）。
+  final int targetBlockChars;
+
+  /// 积压较多时的单块上限。
+  final int maxBlockChars;
 
   String _targetText;
   int _revealedLength;
@@ -51,9 +55,7 @@ class StreamingChunkBuffer {
   int get pendingLength =>
       (_targetText.length - _revealedLength).clamp(0, _targetText.length);
 
-  /// 更新目标文本。
-  ///
-  /// 如果文本发生重置（如切换消息、非前缀变更或缩短），会安全对齐长度。
+  /// 更新目标文本；若发生非前缀替换则安全对齐长度。
   void updateTarget(String nextTarget, {bool revealImmediately = false}) {
     final isPrefixGrowth =
         nextTarget.length >= _targetText.length &&
@@ -67,18 +69,45 @@ class StreamingChunkBuffer {
     }
   }
 
-  /// 推进释放下一个语义块；如果没有待释放文本则返回 null。
+  /// 判断当前缓冲是否已攒够“一大段”可供从容释放。
   ///
-  /// [drainFast] 为 true 时（例如流式刚结束，正在优雅收尾）会加速释放。
+  /// [forcePartial] 为 true（低速模型兜底超时或流式收尾）时直接放行。
+  bool isReadyToReveal({bool forcePartial = false}) {
+    if (!hasPending) return false;
+    if (forcePartial) return true;
+
+    final pending = pendingLength;
+    if (pending >= targetBlockChars) return true;
+
+    // 只有攒够最小块长度且遇到完整段落边界 \n\n，才整段放出（避免短标题单独蹦出一行）
+    if (pending >= minBlockChars) {
+      final paraBreak =
+          _targetText.indexOf('\n\n', _revealedLength + minBlockChars ~/ 2);
+      if (paraBreak != -1) return true;
+    }
+
+    return false;
+  }
+
+  /// 推进释放下一大段；尚未攒够且非强制放行时返回 null。
   StreamingTextChunk? revealNext(
     Duration now, {
     bool drainFast = false,
+    bool forcePartial = false,
   }) {
     if (!hasPending) return null;
+    if (!drainFast && !isReadyToReveal(forcePartial: forcePartial)) {
+      return null;
+    }
 
     final pending = _targetText.length - _revealedLength;
-    final desiredSize = _computeDesiredChunkSize(pending, drainFast: drainFast);
-    final endIndex = _findSemanticBoundary(_targetText, _revealedLength, desiredSize);
+    final desiredSize = _computeDesiredBlockSize(pending, drainFast: drainFast);
+    final endIndex = _findSectionBoundary(
+      _targetText,
+      _revealedLength,
+      desiredSize,
+      minBlockChars: minBlockChars,
+    );
 
     final chunkText = _targetText.substring(_revealedLength, endIndex);
     _revealedLength = endIndex;
@@ -104,90 +133,113 @@ class StreamingChunkBuffer {
     );
   }
 
-  /// 根据积压量动态决定本次释放的理想字符数。
-  int _computeDesiredChunkSize(int pending, {required bool drainFast}) {
+  int _computeDesiredBlockSize(int pending, {required bool drainFast}) {
     if (drainFast) {
-      return (pending / 2).ceil().clamp(normalChunkChars, maxChunkChars * 2);
+      if (pending <= targetBlockChars) return pending;
+      return (pending * 0.6).ceil().clamp(targetBlockChars, maxBlockChars * 2);
     }
-    if (pending <= minChunkChars) return pending;
-    if (pending <= 24) return normalChunkChars;
-    if (pending <= 80) return (normalChunkChars * 1.8).round();
-    // 大量积压时按比例追赶，避免流式结束后滞后过久
-    return (pending * 0.28).ceil().clamp(normalChunkChars * 2, maxChunkChars);
+    if (pending <= targetBlockChars) return pending;
+    if (pending <= 360) return targetBlockChars;
+    return (pending * 0.45).ceil().clamp(targetBlockChars, maxBlockChars);
   }
 
-  /// 从 [start] 起寻找不超过 [desiredSize] 附近的自然语义边界。
-  static int _findSemanticBoundary(String text, int start, int desiredSize) {
+  /// 优先按「达到最小长度后的完整段落 (\n\n) -> 句末标点 -> 换行 -> 词边界」切出一整大段。
+  static int _findSectionBoundary(
+    String text,
+    int start,
+    int desiredSize, {
+    required int minBlockChars,
+  }) {
     final maxEnd = (start + desiredSize).clamp(start, text.length);
-    if (maxEnd >= text.length) return text.length;
 
-    // 1. 优先检查区间内是否有换行符，遇到段落边界提前收口让块切分更自然
-    final newlineIdx = text.indexOf('\n', start);
-    if (newlineIdx != -1 && newlineIdx < maxEnd) {
-      var end = newlineIdx + 1;
-      // 连续换行一并吞入，避免产生空白 chunk
+    // 1. 优先在 [start + minBlockChars/2, maxEnd + 60] 内寻找完整段落边界 \n\n
+    final paraMinStart =
+        (start + (minBlockChars ~/ 2)).clamp(start, text.length);
+    final paraSearchEnd = (maxEnd + 60).clamp(maxEnd, text.length);
+    final paraIdx = text.indexOf('\n\n', paraMinStart);
+    if (paraIdx != -1 && paraIdx < paraSearchEnd) {
+      var end = paraIdx + 2;
       while (end < text.length && text.codeUnitAt(end) == 0x0A) {
         end++;
       }
       return _avoidSplittingSurrogatePair(text, end);
     }
 
-    // 2. 在目标长度附近向后/向前小范围寻找自然断点（空格、中英文标点）
-    final searchStart = (start + (desiredSize * 0.45).floor()).clamp(start + 1, maxEnd);
-    final lookAheadEnd = (maxEnd + 6).clamp(maxEnd, text.length);
+    if (maxEnd >= text.length) return text.length;
 
-    // 先在 [maxEnd, lookAheadEnd] 找最近的标点或空白，避免把英文词硬截断
+    // 2. 在目标大段附近寻找句末标点，避免半句话断开
+    final lookAheadEnd = (maxEnd + 36).clamp(maxEnd, text.length);
+    final minSearch =
+        (start + (desiredSize * 0.6).floor()).clamp(start + 1, maxEnd);
+
     for (var i = maxEnd; i < lookAheadEnd; i++) {
-      final code = text.codeUnitAt(i);
-      if (_isBreakAfterChar(code)) {
+      if (_isSentenceEnd(text.codeUnitAt(i))) {
         return _avoidSplittingSurrogatePair(text, i + 1);
       }
-      if (_isWhitespace(code)) {
+    }
+    for (var i = maxEnd - 1; i >= minSearch; i--) {
+      if (_isSentenceEnd(text.codeUnitAt(i))) {
         return _avoidSplittingSurrogatePair(text, i + 1);
       }
     }
 
-    // 再在 [searchStart, maxEnd] 反向找自然断点
-    for (var i = maxEnd - 1; i >= searchStart; i--) {
-      final code = text.codeUnitAt(i);
-      if (_isBreakAfterChar(code) || _isWhitespace(code)) {
+    // 3. 其次在换行处收口（适用于多行列表、长代码块）
+    for (var i = maxEnd - 1; i >= minSearch; i--) {
+      if (text.codeUnitAt(i) == 0x0A) {
         return _avoidSplittingSurrogatePair(text, i + 1);
       }
     }
 
-    // 若均为连续汉字或无空格长串，直接按目标长度切分并保护代理对
+    // 4. 最后在空白或软标点处收口，保护英文单词与代理对
+    final wordLookAhead = (maxEnd + 12).clamp(maxEnd, text.length);
+    for (var i = maxEnd; i < wordLookAhead; i++) {
+      final code = text.codeUnitAt(i);
+      if (_isWhitespace(code) || _isSoftPunctuation(code)) {
+        return _avoidSplittingSurrogatePair(text, i + 1);
+      }
+    }
+    for (var i = maxEnd - 1; i >= minSearch; i--) {
+      final code = text.codeUnitAt(i);
+      if (_isWhitespace(code) || _isSoftPunctuation(code)) {
+        return _avoidSplittingSurrogatePair(text, i + 1);
+      }
+    }
+
     return _avoidSplittingSurrogatePair(text, maxEnd);
   }
 
   static bool _isWhitespace(int codeUnit) =>
       codeUnit == 0x20 || codeUnit == 0x09 || codeUnit == 0x0A || codeUnit == 0x0D;
 
-  /// 常见中英文标点，适合在标点后断开。
-  static bool _isBreakAfterChar(int codeUnit) {
+  static bool _isSentenceEnd(int codeUnit) {
     switch (codeUnit) {
-      case 0x2C: // ,
-      case 0x2E: // .
-      case 0x3B: // ;
-      case 0x3A: // :
-      case 0x21: // !
-      case 0x3F: // ?
       case 0x3002: // 。
-      case 0xFF0C: // ，
-      case 0x3001: // 、
-      case 0xFF1B: // ；
-      case 0xFF1A: // ：
       case 0xFF01: // ！
       case 0xFF1F: // ？
-      case 0xFF09: // ）
-      case 0x300B: // 》
-      case 0x201D: // ”
+      case 0xFF1B: // ；
+      case 0x2E: // .
+      case 0x21: // !
+      case 0x3F: // ?
+      case 0x3B: // ;
         return true;
       default:
         return false;
     }
   }
 
-  /// 如果切割点正好落在 UTF-16 高低代理对之间，向后顺延一位避免乱码。
+  static bool _isSoftPunctuation(int codeUnit) {
+    switch (codeUnit) {
+      case 0x2C: // ,
+      case 0x3A: // :
+      case 0xFF0C: // ，
+      case 0x3001: // 、
+      case 0xFF1A: // ：
+        return true;
+      default:
+        return false;
+    }
+  }
+
   static int _avoidSplittingSurrogatePair(String text, int index) {
     if (index <= 0 || index >= text.length) return index;
     final prev = text.codeUnitAt(index - 1);

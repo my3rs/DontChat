@@ -11,9 +11,11 @@ import 'package:path/path.dart' as p;
 import '../../core/theme/dontchat_colors.dart';
 import '../../core/theme/dontchat_theme.dart';
 import '../../core/widgets/m3e_widgets.dart';
+import '../../core/widgets/window_drag_area.dart';
 import '../../core/workspace/default_workspace.dart';
 import '../../models/chat_models.dart';
 import '../../state/app_state.dart';
+import 'chat_message_viewport.dart';
 import 'message_turn_widget.dart';
 
 class ChatSurface extends ConsumerStatefulWidget {
@@ -25,27 +27,18 @@ class ChatSurface extends ConsumerStatefulWidget {
 
 class _ChatSurfaceState extends ConsumerState<ChatSurface>
     with SingleTickerProviderStateMixin {
-  final _scrollController = ScrollController();
+  final _viewportController = ChatMessageViewportController();
   final _composerController = TextEditingController();
   final _composerFocusNode = FocusNode();
   final _modelSearchController = TextEditingController();
   final _modelMenuLayerLink = LayerLink();
   final _modelMenuOverlayController = OverlayPortalController();
   late final AnimationController _modelMenuController;
-  final Map<String, GlobalKey> _turnKeys = {};
 
   bool _composerFocused = false;
   bool _isDraggingFiles = false;
   bool _modelMenuOpen = false;
   String _modelSearch = '';
-  bool _webSearchOn = true;
-  int _activeTurnIndex = 0;
-
-  bool _isAtBottom = true;
-  bool _showScrollToBottom = false;
-  String? _lastThreadId;
-  int _lastStreamSignature = 0;
-  List<String> _currentUserTurnIds = const [];
 
   @override
   void initState() {
@@ -61,7 +54,6 @@ class _ChatSurfaceState extends ConsumerState<ChatSurface>
           _modelMenuOverlayController.hide();
         }
       });
-    _scrollController.addListener(_handleScroll);
     _composerFocusNode.addListener(() {
       if (mounted) setState(() => _composerFocused = _composerFocusNode.hasFocus);
     });
@@ -70,8 +62,6 @@ class _ChatSurfaceState extends ConsumerState<ChatSurface>
   @override
   void dispose() {
     _modelMenuController.dispose();
-    _scrollController.removeListener(_handleScroll);
-    _scrollController.dispose();
     _composerController.dispose();
     _composerFocusNode.dispose();
     _modelSearchController.dispose();
@@ -105,66 +95,6 @@ class _ChatSurfaceState extends ConsumerState<ChatSurface>
     }
     if (items.isNotEmpty) {
       ref.read(appStateProvider.notifier).addAttachments(items);
-    }
-  }
-
-  void _handleScroll() {
-    if (!_scrollController.hasClients) return;
-    final pos = _scrollController.position;
-    final distanceFromBottom = (pos.maxScrollExtent - pos.pixels).clamp(0.0, double.infinity);
-    final nextAtBottom = distanceFromBottom < 80;
-    final nextShowBtn = distanceFromBottom > 120;
-
-    var nextActive = _activeTurnIndex;
-    if (_currentUserTurnIds.isNotEmpty) {
-      int? lastAboveAnchor;
-      int? firstVisible;
-      for (var i = 0; i < _currentUserTurnIds.length; i++) {
-        final ctx = _turnKeys[_currentUserTurnIds[i]]?.currentContext;
-        if (ctx == null) continue;
-        final box = ctx.findRenderObject() as RenderBox?;
-        if (box == null || !box.hasSize) continue;
-        final dy = box.localToGlobal(Offset.zero).dy;
-        firstVisible ??= i;
-        if (dy <= 180) {
-          lastAboveAnchor = i;
-        }
-      }
-      if (lastAboveAnchor != null) {
-        nextActive = lastAboveAnchor;
-      } else if (firstVisible != null) {
-        nextActive = firstVisible;
-      }
-    }
-
-    if (nextAtBottom != _isAtBottom ||
-        nextShowBtn != _showScrollToBottom ||
-        nextActive != _activeTurnIndex) {
-      setState(() {
-        _isAtBottom = nextAtBottom;
-        _showScrollToBottom = nextShowBtn;
-        _activeTurnIndex = nextActive;
-      });
-    }
-  }
-
-  void _scrollToBottom({bool animate = true}) {
-    if (!_scrollController.hasClients) return;
-    final target = _scrollController.position.maxScrollExtent;
-    if (animate && !MediaQuery.disableAnimationsOf(context)) {
-      _scrollController.animateTo(
-        target,
-        duration: DontChatTokens.normalDuration,
-        curve: DontChatTokens.easeOut,
-      );
-    } else {
-      _scrollController.jumpTo(target);
-    }
-    if (!_isAtBottom || _showScrollToBottom) {
-      setState(() {
-        _isAtBottom = true;
-        _showScrollToBottom = false;
-      });
     }
   }
 
@@ -231,57 +161,9 @@ class _ChatSurfaceState extends ConsumerState<ChatSurface>
     final text = _composerController.text.trim();
     if (text.isEmpty) return;
     _composerController.clear();
-    _isAtBottom = true;
-    _showScrollToBottom = false;
     ref.read(appStateProvider.notifier).sendMessage(text);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scrollController.hasClients) return;
-      if (MediaQuery.disableAnimationsOf(context)) {
-        _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
-      } else {
-        _scrollController.animateTo(
-          _scrollController.position.maxScrollExtent + 220,
-          duration: DontChatTokens.normalDuration,
-          curve: DontChatTokens.easeOut,
-        );
-      }
-    });
-  }
-
-  void _scrollToMessage(String id, int index) {
-    setState(() => _activeTurnIndex = index);
-    final ctx = _turnKeys[id]?.currentContext;
-    if (ctx != null) {
-      Scrollable.ensureVisible(
-        ctx,
-        duration:
-            DontChatTokens.duration(context, DontChatTokens.normalDuration),
-        curve: DontChatTokens.easeOut,
-        alignment: 0.08,
-      );
-      return;
-    }
-
-    // Fallback for lazy-loaded items in long threads: estimate offset first,
-    // then refine with Scrollable.ensureVisible once built.
-    if (!_scrollController.hasClients) return;
-    final total = _currentUserTurnIds.length;
-    final ratio = total <= 1 ? 0.0 : (index / (total - 1)).clamp(0.0, 1.0);
-    final maxExtent = _scrollController.position.maxScrollExtent;
-    final estimated = (maxExtent * ratio).clamp(0.0, maxExtent);
-    _scrollController.jumpTo(estimated);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final retryCtx = _turnKeys[id]?.currentContext;
-      if (retryCtx != null && mounted) {
-        Scrollable.ensureVisible(
-          retryCtx,
-          duration:
-              DontChatTokens.duration(context, DontChatTokens.normalDuration),
-          curve: DontChatTokens.easeOut,
-          alignment: 0.08,
-        );
-      }
-    });
+    // 若发送前用户正在向上翻阅历史，平滑回到最新消息底部
+    _viewportController.scrollToBottom(animate: true);
   }
 
   @override
@@ -291,40 +173,8 @@ class _ChatSurfaceState extends ConsumerState<ChatSurface>
     final notifier = ref.read(appStateProvider.notifier);
     final thread = state.activeThread;
 
-    final userMessages =
-        thread.messages.where((m) => m.role == MessageRole.user).toList();
-    _currentUserTurnIds = [for (final m in userMessages) m.id];
     final lastAssistantIndex =
         thread.messages.lastIndexWhere((m) => m.role == MessageRole.assistant);
-
-    // Reset navigation & scroll tracking when switching threads.
-    if (_lastThreadId != thread.id) {
-      _lastThreadId = thread.id;
-      _turnKeys.clear();
-      _activeTurnIndex = 0;
-      _isAtBottom = true;
-      _showScrollToBottom = false;
-      _lastStreamSignature = 0;
-    }
-
-    // Auto-follow bottom during streaming when user is within bottom threshold.
-    final lastMsg = thread.messages.isEmpty ? null : thread.messages.last;
-    final streamSignature = thread.messages.length * 1000003 +
-        (lastMsg?.content.length ?? 0) +
-        (lastMsg?.thinking.length ?? 0) +
-        (lastMsg?.errorMessage?.length ?? 0);
-    if (state.isGenerating &&
-        _isAtBottom &&
-        streamSignature != _lastStreamSignature) {
-      _lastStreamSignature = streamSignature;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _isAtBottom && _scrollController.hasClients) {
-          _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
-        }
-      });
-    } else {
-      _lastStreamSignature = streamSignature;
-    }
 
     // Flush edge-to-edge chat surface matching `.chat-surface` in design/index.html
     return DropTarget(
@@ -340,7 +190,7 @@ class _ChatSurfaceState extends ConsumerState<ChatSurface>
           children: [
           Column(
             children: [
-              _buildHeader(context, state, notifier),
+              RepaintBoundary(child: _buildHeader(context, state, notifier)),
               Expanded(
                 child: Stack(
                   children: [
@@ -358,137 +208,60 @@ class _ChatSurfaceState extends ConsumerState<ChatSurface>
                         },
                       )
                     else
-                      SelectionArea(
-                        child: ListView.separated(
-                          controller: _scrollController,
-                          padding: const EdgeInsets.fromLTRB(36, 24, 36, 176),
-                          itemCount: thread.messages.length,
-                          separatorBuilder: (_, _) => const SizedBox(height: 24),
-                          itemBuilder: (context, index) {
-                            final msg = thread.messages[index];
-                            final key = _turnKeys.putIfAbsent(
-                              msg.id,
-                              () => GlobalKey(),
-                            );
-                            return Center(
-                              child: ConstrainedBox(
-                                constraints: const BoxConstraints(maxWidth: 740),
-                                child: Container(
-                                  key: key,
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.stretch,
-                                    children: [
-                                      MessageTurnWidget(
-                                        message: msg,
-                                        modelName:
-                                            state.activeModel?.displayName ??
-                                                'Assistant',
-                                        isLatest: index == lastAssistantIndex,
-                                        activeArtifactId:
-                                            state.artifactPanelOpen
-                                                ? state.activeArtifact?.id
-                                                : null,
-                                        onOpenArtifact:
-                                            notifier.toggleArtifactPanel,
-                                        onOpenSettings: () => notifier
-                                            .openSettings(SettingsTab.models),
-                                        onRegenerate: state.isGenerating
-                                            ? null
-                                            : () => notifier
-                                                .regenerateFromMessage(msg.id),
-                                        onBranch: state.isGenerating
-                                            ? null
-                                            : () {
-                                                final branched = notifier
-                                                    .branchFromMessage(msg.id);
-                                                if (branched != null) {
-                                                  _composerFocusNode
-                                                      .requestFocus();
-                                                  WidgetsBinding.instance
-                                                      .addPostFrameCallback(
-                                                    (_) => _scrollToBottom(
-                                                      animate: false,
-                                                    ),
-                                                  );
-                                                }
-                                              },
-                                      ),
-                                      if (thread.isBranch &&
-                                          thread.branchMessageCount != null &&
-                                          index ==
-                                              thread.branchMessageCount! - 1)
-                                        const _BranchSplitDivider(),
-                                    ],
-                                  ),
-                                ),
+                      ChatMessageViewport(
+                        key: ValueKey(thread.id),
+                        controller: _viewportController,
+                        messages: thread.messages,
+                        itemBuilder: (context, msg, index) {
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              MessageTurnWidget(
+                                message: msg,
+                                modelName: state.activeModel?.displayName ??
+                                    'Assistant',
+                                isLatest: index == lastAssistantIndex,
+                                activeArtifactId: state.artifactPanelOpen
+                                    ? state.activeArtifact?.id
+                                    : null,
+                                defaultCollapseThinking:
+                                    state.defaultCollapseThinking,
+                                autoCollapseThinkingAfterComplete:
+                                    state.autoCollapseThinkingAfterComplete,
+                                onOpenArtifact: notifier.toggleArtifactPanel,
+                                onOpenSettings: () => notifier
+                                    .openSettings(SettingsTab.models),
+                                onRegenerate: state.isGenerating
+                                    ? null
+                                    : () =>
+                                        notifier.regenerateFromMessage(msg.id),
+                                onBranch: state.isGenerating
+                                    ? null
+                                    : () {
+                                        final branched = notifier
+                                            .branchFromMessage(msg.id);
+                                        if (branched != null) {
+                                          _composerFocusNode.requestFocus();
+                                        }
+                                      },
                               ),
-                            );
-                          },
-                        ),
-                      ),
-                    if (userMessages.isNotEmpty)
-                      Positioned(
-                        right: 14,
-                        top: 0,
-                        bottom: 120,
-                        child: _TurnNavigationRail(
-                          turns: userMessages,
-                          activeIndex: _activeTurnIndex,
-                          onJump: _scrollToMessage,
-                        ),
-                      ),
-                    if (thread.messages.isNotEmpty)
-                      Positioned(
-                        left: 0,
-                        right: 0,
-                        bottom: 138,
-                        child: IgnorePointer(
-                          ignoring: !_showScrollToBottom,
-                          child: AnimatedOpacity(
-                            opacity: _showScrollToBottom ? 1.0 : 0.0,
-                            duration: DontChatTokens.duration(
-                              context,
-                              DontChatTokens.fastDuration,
-                            ),
-                            curve: DontChatTokens.easeOut,
-                            child: AnimatedScale(
-                              scale: _showScrollToBottom ? 1.0 : 0.85,
-                              duration: DontChatTokens.duration(
-                                context,
-                                DontChatTokens.fastDuration,
-                              ),
-                              curve: DontChatTokens.easeOut,
-                              child: Center(
-                                child: M3eIconButton(
-                                  icon: LucideIcons.arrowDown,
-                                  tooltip: '回到底部',
-                                  variant: M3eIconButtonVariant.outlined,
-                                  size: 34,
-                                  iconSize: 16,
-                                  backgroundColor: dc.cardBg,
-                                  hoverBackgroundColor: dc.slotBg,
-                                  borderColor: dc.divider,
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: dc.popoverShadowColor,
-                                      blurRadius: 14,
-                                      offset: const Offset(0, 4),
-                                    ),
-                                  ],
-                                  onPressed: () =>
-                                      _scrollToBottom(animate: true),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
+                              if (thread.isBranch &&
+                                  thread.branchMessageCount != null &&
+                                  index == thread.branchMessageCount! - 1)
+                                const _BranchSplitDivider(),
+                            ],
+                          );
+                        },
                       ),
                     Positioned(
                       left: 0,
                       right: 0,
                       bottom: 0,
-                      child: _buildFloatingComposerDock(context, state, notifier),
+                      // 隔离悬浮渐变输入框与下方滚动视口的绘制层，防止滚动或按钮悬停时互相污染重绘
+                      child: RepaintBoundary(
+                        child:
+                            _buildFloatingComposerDock(context, state, notifier),
+                      ),
                     ),
                   ],
                 ),
@@ -540,169 +313,109 @@ class _ChatSurfaceState extends ConsumerState<ChatSurface>
     AppStateNotifier notifier,
   ) {
     final dc = context.dc;
-    final totalChars = state.activeThread.messages.fold<int>(
-      0,
-      (sum, m) => sum + m.content.length + m.thinking.length,
-    );
-    final estTokens = (totalChars / 3.5).round();
-    const maxTokens = 200000;
-    final usageFactor = (estTokens / maxTokens).clamp(0.02, 1.0);
-    final formattedEst = estTokens >= 1000
-        ? '${(estTokens / 1000).toStringAsFixed(1)}k'
-        : '$estTokens';
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final showContextMeter = constraints.maxWidth >= 540;
-        return Container(
-          height: 54,
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          decoration: BoxDecoration(
-            color: dc.cardBg,
-            border: Border(bottom: BorderSide(color: dc.dividerSoft)),
+    return Container(
+      height: 54,
+      decoration: BoxDecoration(
+        color: dc.cardBg,
+        border: Border(bottom: BorderSide(color: dc.dividerSoft)),
+      ),
+      child: Stack(
+        children: [
+          // 底层铺满整个标题栏以响应窗口拖拽与双击缩放，消除模型按钮四周的拖动盲区
+          const Positioned.fill(
+            child: WindowDragArea(),
           ),
-          child: Row(
-            children: [
-              Expanded(
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: OverlayPortal(
-                    controller: _modelMenuOverlayController,
-                    overlayChildBuilder: (overlayContext) {
-                      return AnimatedBuilder(
-                        animation: _modelMenuController,
-                        builder: (context, child) {
-                          if (!_modelMenuOpen &&
-                              _modelMenuController.isDismissed) {
-                            return const SizedBox.shrink();
-                          }
-                          final t = _modelMenuController.value;
-                          final motionT = _modelMenuOpen
-                              ? DontChatTokens.easeOut.transform(t)
-                              : Curves.easeInCubic.transform(t);
-                          final fadeT =
-                              Curves.easeOut.transform(t).clamp(0.0, 1.0);
-                          return Stack(
-                            children: [
-                              if (_modelMenuOpen)
-                                Positioned.fill(
-                                  child: GestureDetector(
-                                    behavior: HitTestBehavior.translucent,
-                                    onTap: _closeModelMenu,
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: OverlayPortal(
+                      controller: _modelMenuOverlayController,
+                      overlayChildBuilder: (overlayContext) {
+                        return AnimatedBuilder(
+                          animation: _modelMenuController,
+                          builder: (context, child) {
+                            if (!_modelMenuOpen &&
+                                _modelMenuController.isDismissed) {
+                              return const SizedBox.shrink();
+                            }
+                            final t = _modelMenuController.value;
+                            final motionT = _modelMenuOpen
+                                ? DontChatTokens.easeOut.transform(t)
+                                : Curves.easeInCubic.transform(t);
+                            final fadeT =
+                                Curves.easeOut.transform(t).clamp(0.0, 1.0);
+                            return Stack(
+                              children: [
+                                if (_modelMenuOpen)
+                                  Positioned.fill(
+                                    child: GestureDetector(
+                                      behavior: HitTestBehavior.translucent,
+                                      onTap: _closeModelMenu,
+                                    ),
                                   ),
-                                ),
-                              CompositedTransformFollower(
-                                link: _modelMenuLayerLink,
-                                showWhenUnlinked: false,
-                                targetAnchor: Alignment.bottomLeft,
-                                followerAnchor: Alignment.topLeft,
-                                offset: const Offset(-2, 7),
-                                child: IgnorePointer(
-                                  ignoring: !_modelMenuOpen,
-                                  child: Opacity(
-                                    opacity: fadeT,
-                                    child: Transform.translate(
-                                      offset: Offset(0, -8 * (1 - motionT)),
-                                      child: Transform.scale(
-                                        scale: 0.96 + 0.04 * motionT,
-                                        alignment: Alignment.topLeft,
-                                        child: child,
+                                CompositedTransformFollower(
+                                  link: _modelMenuLayerLink,
+                                  showWhenUnlinked: false,
+                                  targetAnchor: Alignment.bottomLeft,
+                                  followerAnchor: Alignment.topLeft,
+                                  offset: const Offset(-2, 7),
+                                  child: IgnorePointer(
+                                    ignoring: !_modelMenuOpen,
+                                    child: Opacity(
+                                      opacity: fadeT,
+                                      child: Transform.translate(
+                                        offset: Offset(0, -8 * (1 - motionT)),
+                                        child: Transform.scale(
+                                          scale: 0.96 + 0.04 * motionT,
+                                          alignment: Alignment.topLeft,
+                                          child: child,
+                                        ),
                                       ),
                                     ),
                                   ),
                                 ),
-                              ),
-                            ],
-                          );
-                        },
-                        child: _M3EModelPopover(
-                          state: state,
-                          search: _modelSearch,
-                          searchController: _modelSearchController,
-                          autofocus: _modelMenuOpen,
-                          onSearchChanged: (v) =>
-                              setState(() => _modelSearch = v),
-                          onClose: _closeModelMenu,
-                          onSelectModel: (m) {
-                            notifier.selectModel(m);
-                            _closeModelMenu();
+                              ],
+                            );
                           },
+                          child: _M3EModelPopover(
+                            state: state,
+                            search: _modelSearch,
+                            searchController: _modelSearchController,
+                            autofocus: _modelMenuOpen,
+                            onSearchChanged: (v) =>
+                                setState(() => _modelSearch = v),
+                            onClose: _closeModelMenu,
+                            onSelectModel: (m) {
+                              notifier.selectModel(m);
+                              _closeModelMenu();
+                            },
+                          ),
+                        );
+                      },
+                      child: CompositedTransformTarget(
+                        link: _modelMenuLayerLink,
+                        child: _HeaderModelTrigger(
+                          key: const ValueKey('header_model_trigger'),
+                          modelName: state.activeModel?.displayName ?? '未选择模型',
+                          providerName:
+                              state.activeModel?.providerName ?? '请在设置中配置',
+                          isOpen: _modelMenuOpen,
+                          onTap: _toggleModelMenu,
                         ),
-                      );
-                    },
-                    child: CompositedTransformTarget(
-                      link: _modelMenuLayerLink,
-                      child: _HeaderModelTrigger(
-                        modelName: state.activeModel?.displayName ?? '未选择模型',
-                        providerName:
-                            state.activeModel?.providerName ?? '请在设置中配置',
-                        isOpen: _modelMenuOpen,
-                        onTap: _toggleModelMenu,
                       ),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              if (showContextMeter)
-                Tooltip(
-                  message: '当前会话估算上下文：$estTokens / 200,000 tokens',
-                  child: Container(
-                    height: 28,
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                    margin: const EdgeInsets.only(right: 6),
-                    decoration: BoxDecoration(
-                      color: dc.slotBg,
-                      borderRadius:
-                          BorderRadius.circular(DontChatTokens.radiusPill),
-                    ),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 34,
-                          height: 4,
-                          decoration: BoxDecoration(
-                            color: dc.divider,
-                            borderRadius: BorderRadius.circular(
-                              DontChatTokens.radiusPill,
-                            ),
-                          ),
-                          alignment: Alignment.centerLeft,
-                          child: AnimatedFractionallySizedBox(
-                            duration: DontChatTokens.duration(
-                              context,
-                              DontChatTokens.spatialDefaultDuration,
-                            ),
-                            curve: DontChatTokens.spatialDefaultCurve,
-                            alignment: Alignment.centerLeft,
-                            widthFactor: usageFactor,
-                            child: Container(
-                              decoration: BoxDecoration(
-                                color: dc.accent,
-                                borderRadius: BorderRadius.circular(
-                                  DontChatTokens.radiusPill,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          '$formattedEst / 200k',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: dc.textSecondary,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-            ],
+              ],
+            ),
           ),
-        );
-      },
+        ],
+      ),
     );
   }
 
@@ -864,95 +577,117 @@ class _ChatSurfaceState extends ConsumerState<ChatSurface>
                   ),
                 ),
                 const SizedBox(height: 10),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Expanded(
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          _ComposerPillToggle(
-                            key: const ValueKey('composer_attach_button'),
-                            icon: LucideIcons.paperclip,
-                            label: state.pendingAttachments.isEmpty
-                                ? ''
-                                : '${state.pendingAttachments.length}',
-                            active: state.pendingAttachments.isNotEmpty,
-                            tooltip: state.pendingAttachments.isEmpty
-                                ? '添加附件（图片、PDF 或代码文件，也可直接拖入窗口）'
-                                : '已添加 ${state.pendingAttachments.length} 个附件（点击继续添加）',
-                            onTap: _pickAttachments,
-                          ),
-                          SizedBox(
-                            height: 30,
-                            child: Center(
-                              child: Container(
-                                width: 1,
-                                height: 16,
-                                margin: const EdgeInsets.symmetric(horizontal: 6),
-                                color: dc.dividerSoft,
+                // 独立重绘边界：鼠标划过底部能力胶囊按钮时，不触发外层输入框 blurRadius:24 阴影重绘
+                RepaintBoundary(
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                    // 估算当前会话已用上下文，优先读取当前模型配置的上下文窗口
+                    final totalChars = state.activeThread.messages.fold<int>(
+                      0,
+                      (sum, m) => sum + m.content.length + m.thinking.length,
+                    );
+                    final estTokens = (totalChars / 3.5).round();
+                    final configuredWindow = state.activeModel?.contextWindow ?? 0;
+                    final maxTokens = configuredWindow > 0 ? configuredWindow : 128000;
+                    final showContextBar = constraints.maxWidth >= 420;
+
+                    return Row(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Expanded(
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              _ComposerPillToggle(
+                                key: const ValueKey('composer_attach_button'),
+                                icon: LucideIcons.paperclip,
+                                label: state.pendingAttachments.isEmpty
+                                    ? ''
+                                    : '${state.pendingAttachments.length}',
+                                active: state.pendingAttachments.isNotEmpty,
+                                tooltip: state.pendingAttachments.isEmpty
+                                    ? '添加附件（图片、PDF 或代码文件，也可直接拖入窗口）'
+                                    : '已添加 ${state.pendingAttachments.length} 个附件（点击继续添加）',
+                                onTap: _pickAttachments,
                               ),
-                            ),
-                          ),
-                          Expanded(
-                            child: _ComposerStandardButtonGroup(
-                              key: const ValueKey(
-                                'composer_capability_button_group',
-                              ),
-                              children: [
-                                _ComposerPillToggle(
-                                  key: const ValueKey('web_search_toggle_pill'),
-                                  icon: LucideIcons.globe,
-                                  label: '联网搜索',
-                                  active: _webSearchOn,
-                                  onTap: () => setState(
-                                    () => _webSearchOn = !_webSearchOn,
+                              SizedBox(
+                                height: 30,
+                                child: Center(
+                                  child: Container(
+                                    width: 1,
+                                    height: 16,
+                                    margin: const EdgeInsets.symmetric(horizontal: 6),
+                                    color: dc.dividerSoft,
                                   ),
                                 ),
-                                _ThinkingComposerPill(
-                                  level: state.thinkingLevel,
-                                  onSelectLevel: notifier.setThinkingLevel,
-                                ),
-                                _ComposerPillToggle(
-                                  key: const ValueKey('agent_mode_toggle_pill'),
-                                  icon: LucideIcons.terminal,
-                                  label: agentEnabled ? '本地工具' : '仅对话',
-                                  active: agentEnabled,
-                                  tooltip: agentEnabled
-                                      ? '已授予本地文件与终端操作权限（点击切回仅对话，将隐藏并暂存当前工作区）'
-                                      : '当前为纯对话模式（点击开启本地工具，默认使用 $kDefaultWorkspaceDisplayPath）',
-                                  onTap: notifier.toggleActiveThreadAgentMode,
-                                ),
-                                if (agentEnabled)
-                                  _WorkspaceComposerPill(
-                                    workingDirectory:
-                                        state.activeThread.workingDirectory,
-                                    onPickDirectory: _pickWorkspaceDirectory,
-                                    onRevealInFileManager:
-                                        _revealWorkspaceInFileManager,
-                                    onResetToDefault: _resetWorkspaceToDefault,
+                              ),
+                              Expanded(
+                                child: _ComposerStandardButtonGroup(
+                                  key: const ValueKey(
+                                    'composer_capability_button_group',
                                   ),
-                              ],
-                            ),
+                                  children: [
+                                    _ComposerPillToggle(
+                                      key: const ValueKey('web_search_toggle_pill'),
+                                      icon: LucideIcons.globe,
+                                      label: '联网搜索',
+                                      active: state.webSearchEnabled,
+                                      onTap: notifier.toggleWebSearch,
+                                    ),
+                                    _ThinkingComposerPill(
+                                      level: state.thinkingLevel,
+                                      onSelectLevel: notifier.setThinkingLevel,
+                                    ),
+                                    _ComposerPillToggle(
+                                      key: const ValueKey('agent_mode_toggle_pill'),
+                                      icon: LucideIcons.terminal,
+                                      label: agentEnabled ? '本地工具' : '仅对话',
+                                      active: agentEnabled,
+                                      tooltip: agentEnabled
+                                          ? '已授予本地文件与终端操作权限（点击切回仅对话，将隐藏并暂存当前工作区）'
+                                          : '当前为纯对话模式（点击开启本地工具，默认使用 $kDefaultWorkspaceDisplayPath）',
+                                      onTap: notifier.toggleActiveThreadAgentMode,
+                                    ),
+                                    if (agentEnabled)
+                                      _WorkspaceComposerPill(
+                                        workingDirectory:
+                                            state.activeThread.workingDirectory,
+                                        onPickDirectory: _pickWorkspaceDirectory,
+                                        onRevealInFileManager:
+                                            _revealWorkspaceInFileManager,
+                                        onResetToDefault: _resetWorkspaceToDefault,
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ],
                           ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    ValueListenableBuilder<TextEditingValue>(
-                      valueListenable: _composerController,
-                      builder: (context, value, _) {
-                        final canSend = value.text.trim().isNotEmpty ||
-                            state.pendingAttachments.isNotEmpty;
-                        return _ComposerSendStopButton(
-                          isGenerating: isGenerating,
-                          canSend: canSend,
-                          onSend: _handleSend,
-                          onStop: notifier.abortGeneration,
-                        );
-                      },
-                    ),
-                  ],
+                        ),
+                        const SizedBox(width: 6),
+                        _ComposerContextUsageBadge(
+                          key: const ValueKey('composer_context_usage_badge'),
+                          usedTokens: estTokens,
+                          maxTokens: maxTokens,
+                          showBar: showContextBar,
+                        ),
+                        const SizedBox(width: 6),
+                        ValueListenableBuilder<TextEditingValue>(
+                          valueListenable: _composerController,
+                          builder: (context, value, _) {
+                            final canSend = value.text.trim().isNotEmpty ||
+                                state.pendingAttachments.isNotEmpty;
+                            return _ComposerSendStopButton(
+                              isGenerating: isGenerating,
+                              canSend: canSend,
+                              onSend: _handleSend,
+                              onStop: notifier.abortGeneration,
+                            );
+                          },
+                        ),
+                      ],
+                    );
+                  },
+                ),
                 ),
               ],
             ),
@@ -1047,6 +782,114 @@ class _ToolApprovalCard extends StatelessWidget {
             ],
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// 输入框底部右侧的轻量上下文已用指示器，置于发送按钮左侧。
+class _ComposerContextUsageBadge extends StatelessWidget {
+  const _ComposerContextUsageBadge({
+    super.key,
+    required this.usedTokens,
+    required this.maxTokens,
+    required this.showBar,
+  });
+
+  final int usedTokens;
+  final int maxTokens;
+  final bool showBar;
+
+  static String _formatTokenCount(int tokens) {
+    if (tokens >= 1000) {
+      return tokens % 1000 == 0
+          ? '${tokens ~/ 1000}k'
+          : '${(tokens / 1000).toStringAsFixed(1)}k';
+    }
+    return '$tokens';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dc = context.dc;
+    final safeMax = maxTokens > 0 ? maxTokens : 128000;
+    final clampedUsed = usedTokens.clamp(0, safeMax);
+    final remainingTokens = (safeMax - clampedUsed).clamp(0, safeMax);
+    final usedRatio = (clampedUsed / safeMax).clamp(0.0, 1.0);
+    final usedPercent = (usedRatio * 100).round();
+
+    // 平时保持低存在感的中性灰，仅在接近上限时使用柔和语义色提醒
+    final Color barColor;
+    final Color textColor;
+    if (usedRatio >= 0.90) {
+      barColor = dc.danger.withValues(alpha: 0.85);
+      textColor = dc.dangerFg;
+    } else if (usedRatio >= 0.75) {
+      barColor = dc.warningDot.withValues(alpha: 0.85);
+      textColor = dc.warningFg;
+    } else {
+      barColor = dc.textMuted.withValues(alpha: 0.55);
+      textColor = dc.textMuted;
+    }
+
+    final formattedUsed = _formatTokenCount(usedTokens);
+    final formattedMax = _formatTokenCount(safeMax);
+    final formattedRemaining = _formatTokenCount(remainingTokens);
+
+    return Tooltip(
+      message:
+          '上下文已用：$formattedUsed / $formattedMax tokens ($usedPercent%)\n剩余约 $formattedRemaining tokens',
+      child: SizedBox(
+        height: 34,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (showBar) ...[
+                Container(
+                  width: 22,
+                  height: 3,
+                  decoration: BoxDecoration(
+                    color: dc.dividerSoft,
+                    borderRadius: BorderRadius.circular(
+                      DontChatTokens.radiusPill,
+                    ),
+                  ),
+                  alignment: Alignment.centerLeft,
+                  child: AnimatedFractionallySizedBox(
+                    duration: DontChatTokens.duration(
+                      context,
+                      DontChatTokens.spatialDefaultDuration,
+                    ),
+                    curve: DontChatTokens.spatialDefaultCurve,
+                    alignment: Alignment.centerLeft,
+                    widthFactor:
+                        clampedUsed == 0 ? 0.0 : usedRatio.clamp(0.08, 1.0),
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: barColor,
+                        borderRadius: BorderRadius.circular(
+                          DontChatTokens.radiusPill,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 5),
+              ],
+              Text(
+                '$usedPercent%',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w400,
+                  color: textColor,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -2240,6 +2083,7 @@ class _ThinkingStrengthBars extends StatelessWidget {
 
 class _HeaderModelTrigger extends StatefulWidget {
   const _HeaderModelTrigger({
+    super.key,
     required this.modelName,
     required this.providerName,
     required this.isOpen,
@@ -2668,96 +2512,6 @@ class _M3EModelOptionTileState extends State<_M3EModelOptionTile> {
                 ),
               ],
             ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// ChatWise signature Turn Navigation Rail: floating horizontal ticks (12x4 -> 18x4 active).
-class _TurnNavigationRail extends StatelessWidget {
-  const _TurnNavigationRail({
-    required this.turns,
-    required this.activeIndex,
-    required this.onJump,
-  });
-
-  final List<ChatMessage> turns;
-  final int activeIndex;
-  final void Function(String id, int index) onJump;
-
-  static String _truncateLabel(int index, String raw) {
-    final singleLine = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
-    final clipped =
-        singleLine.length > 28 ? '${singleLine.substring(0, 28)}…' : singleLine;
-    return '${index + 1}. $clipped';
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Center(
-      child: SizedBox(
-        width: 24,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (var i = 0; i < turns.length; i++)
-              _TurnTick(
-                label: _truncateLabel(i, turns[i].content),
-                active: i == activeIndex,
-                onTap: () => onJump(turns[i].id, i),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _TurnTick extends StatefulWidget {
-  const _TurnTick({
-    required this.label,
-    required this.active,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool active;
-  final VoidCallback onTap;
-
-  @override
-  State<_TurnTick> createState() => _TurnTickState();
-}
-
-class _TurnTickState extends State<_TurnTick> {
-  bool _hovered = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final dc = context.dc;
-    final highlighted = widget.active || _hovered;
-    return Tooltip(
-      message: widget.label,
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: GestureDetector(
-          onTap: widget.onTap,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 5),
-            child: AnimatedContainer(
-              duration:
-                  DontChatTokens.duration(context, DontChatTokens.fastDuration),
-              curve: DontChatTokens.easeSpring,
-              width: highlighted ? 18 : 12,
-              height: 4,
-              decoration: BoxDecoration(
-                color: highlighted ? dc.accent : dc.divider,
-                borderRadius: BorderRadius.circular(DontChatTokens.radiusPill),
-              ),
-            ),
           ),
         ),
       ),

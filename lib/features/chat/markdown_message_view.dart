@@ -1,6 +1,6 @@
 import 'dart:async';
+import 'dart:collection';
 
-import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -59,18 +59,19 @@ class MarkdownMessageView extends StatefulWidget {
   static List<String> splitMarkdownBlocks(String source) =>
       _splitMarkdownBlocks(source);
 
+  static final RegExp _orderedListRe = RegExp(r'^\s*\d+[.)]\s+');
+  static final RegExp _unorderedListRe = RegExp(r'^\s*[-*+]\s+');
+  static final RegExp _blockquoteRe = RegExp(r'^\s*>');
+  static final RegExp _indentedContRe = RegExp(r'^(?:\s{2,}|\t)\S');
+
   static List<String> _splitMarkdownBlocks(String source) {
+    if (source.isEmpty) return const [];
     final lines = source.split('\n');
     final blocks = <String>[];
     final current = StringBuffer();
     String? activeFence;
     var currentHasList = false;
     var currentIsBlockquote = false;
-
-    final orderedListRe = RegExp(r'^\s*\d+[.)]\s+');
-    final unorderedListRe = RegExp(r'^\s*[-*+]\s+');
-    final blockquoteRe = RegExp(r'^\s*>');
-    final indentedContRe = RegExp(r'^(?:\s{2,}|\t)\S');
 
     String? peekNextNonEmpty(int from) {
       for (var j = from; j < lines.length; j++) {
@@ -96,11 +97,11 @@ class MarkdownMessageView extends StatefulWidget {
         final next = peekNextNonEmpty(i + 1);
         final keepListTogether = currentHasList &&
             next != null &&
-            (orderedListRe.hasMatch(next) ||
-                unorderedListRe.hasMatch(next) ||
-                indentedContRe.hasMatch(next));
+            (_orderedListRe.hasMatch(next) ||
+                _unorderedListRe.hasMatch(next) ||
+                _indentedContRe.hasMatch(next));
         final keepQuoteTogether =
-            currentIsBlockquote && next != null && blockquoteRe.hasMatch(next);
+            currentIsBlockquote && next != null && _blockquoteRe.hasMatch(next);
 
         if (keepListTogether || keepQuoteTogether) {
           if (current.isNotEmpty) current.writeln();
@@ -116,10 +117,11 @@ class MarkdownMessageView extends StatefulWidget {
         }
       } else {
         if (activeFence == null) {
-          if (orderedListRe.hasMatch(line) || unorderedListRe.hasMatch(line)) {
+          if (_orderedListRe.hasMatch(line) ||
+              _unorderedListRe.hasMatch(line)) {
             currentHasList = true;
           }
-          if (current.isEmpty && blockquoteRe.hasMatch(line)) {
+          if (current.isEmpty && _blockquoteRe.hasMatch(line)) {
             currentIsBlockquote = true;
           }
         }
@@ -151,58 +153,59 @@ class MarkdownMessageView extends StatefulWidget {
   }
 }
 
-class _GlobalChunkSpan {
-  const _GlobalChunkSpan({
-    required this.startOffset,
-    required this.endOffset,
-    required this.revealedAt,
-  });
+class _MarkdownMessageViewState extends State<MarkdownMessageView> {
+  /// 从容柔和的大段释放节拍（~500ms），与 650ms 水墨羽化舒展自然衔接，绝不急促频繁。
+  static const Duration _revealInterval = Duration(milliseconds: 500);
 
-  final int startOffset;
-  final int endOffset;
-  final Duration revealedAt;
-}
+  /// 低速模型兜底超时：超过 780ms 仍未攒满整段时柔和放行。
+  static const Duration _maxWaitInterval = Duration(milliseconds: 780);
 
-class _MarkdownMessageViewState extends State<MarkdownMessageView>
-    with SingleTickerProviderStateMixin {
-  static const Duration _revealInterval = Duration(milliseconds: 60);
-  static const Duration _drainInterval = Duration(milliseconds: 28);
-  static const Duration _chunkFadeDuration = Duration(milliseconds: 320);
+  /// 流式结束后的柔和收尾节拍。
+  static const Duration _drainInterval = Duration(milliseconds: 260);
 
   late StreamingChunkBuffer _buffer;
-  late final Ticker _ticker;
-  final List<_GlobalChunkSpan> _activeChunks = [];
-
-  Duration _elapsed = Duration.zero;
-  Duration _lastRevealAt = Duration.zero;
+  Timer? _revealTimer;
+  int _waitedMs = 0;
   int _initialBlockCount = 0;
   bool _hasEverStreamed = false;
   bool _reduceMotion = false;
+  String? _cachedSplitSource;
+  List<String> _cachedBlocks = const [];
+
+  /// 缓存同源文本的块切分结果，避免父组件因其它状态重建时重复扫描全文
+  List<String> _resolveBlocks(String source) {
+    if (_cachedSplitSource == source) {
+      return _cachedBlocks;
+    }
+    _cachedSplitSource = source;
+    _cachedBlocks = MarkdownMessageView._splitMarkdownBlocks(source);
+    return _cachedBlocks;
+  }
 
   bool get _isAnimatingStream =>
-      !_reduceMotion &&
-      (widget.isStreaming || _buffer.hasPending || _activeChunks.isNotEmpty);
+      !_reduceMotion && (widget.isStreaming || _buffer.hasPending);
 
   @override
   void initState() {
     super.initState();
-    _ticker = createTicker(_onTick);
     _hasEverStreamed = widget.isStreaming;
 
-    // 刚进入流式且首包较短时，让首块文字也享有 Grok 淡入；
+    // 刚进入流式且首包较短时，立刻以首块形式平滑浮现（零首包白屏等待），
+    // 后续持续到达的内容按大块节拍攒批释放；
     // 切换回已在生成中的长消息或历史静态消息时，直接呈现已有内容不重播。
     final shouldAnimateInitial =
-        widget.isStreaming && widget.data.isNotEmpty && widget.data.length <= 80;
+        widget.isStreaming && widget.data.isNotEmpty && widget.data.length <= 140;
     if (shouldAnimateInitial) {
       _buffer = StreamingChunkBuffer(initialText: '');
       _buffer.updateTarget(widget.data);
       _initialBlockCount = 0;
-      _revealOneChunk(Duration.zero, drainFast: false);
-      _ensureTickerRunning();
+      _buffer.revealNext(Duration.zero, forcePartial: true);
+      if (_buffer.hasPending) {
+        _scheduleRevealTimer();
+      }
     } else {
       _buffer = StreamingChunkBuffer(initialText: widget.data);
-      _initialBlockCount =
-          MarkdownMessageView._splitMarkdownBlocks(widget.data).length;
+      _initialBlockCount = _resolveBlocks(widget.data).length;
     }
   }
 
@@ -213,9 +216,10 @@ class _MarkdownMessageViewState extends State<MarkdownMessageView>
     if (nextReduce != _reduceMotion) {
       _reduceMotion = nextReduce;
       if (_reduceMotion) {
-        _buffer.flushAll(_elapsed);
-        _activeChunks.clear();
-        if (_ticker.isActive) _ticker.stop();
+        _revealTimer?.cancel();
+        _revealTimer = null;
+        _waitedMs = 0;
+        _buffer.flushAll(Duration.zero);
       }
     }
   }
@@ -234,145 +238,82 @@ class _MarkdownMessageViewState extends State<MarkdownMessageView>
       final isPrefixGrowth = widget.data.length >= oldWidget.data.length &&
           widget.data.startsWith(oldWidget.data);
 
-      if (!isPrefixGrowth) {
-        // 内容被重置或替换：安全对齐，避免偏移错位
-        _activeChunks.clear();
+      if (!isPrefixGrowth ||
+          _reduceMotion ||
+          (!widget.isStreaming && !_hasEverStreamed)) {
+        _revealTimer?.cancel();
+        _revealTimer = null;
+        _waitedMs = 0;
         _buffer.updateTarget(widget.data, revealImmediately: true);
-        _initialBlockCount =
-            MarkdownMessageView._splitMarkdownBlocks(widget.data).length;
-      } else if (_reduceMotion || (!widget.isStreaming && !_hasEverStreamed)) {
-        _activeChunks.clear();
-        _buffer.updateTarget(widget.data, revealImmediately: true);
-        _initialBlockCount =
-            MarkdownMessageView._splitMarkdownBlocks(widget.data).length;
+        _initialBlockCount = _resolveBlocks(widget.data).length;
       } else {
         _buffer.updateTarget(widget.data);
-        // 若当前没有活跃淡入且到达新文本，立刻释放一块降低首字感知延迟
-        if (_activeChunks.isEmpty && _buffer.hasPending) {
-          _revealOneChunk(_elapsed, drainFast: !widget.isStreaming);
+        // 若当前没有运行中的释放定时器且已攒够一大块，直接放出一块降低感知延迟
+        if (_revealTimer == null && _buffer.isReadyToReveal()) {
+          _buffer.revealNext(Duration.zero);
+          _waitedMs = 0;
         }
-        _ensureTickerRunning();
+        _scheduleRevealTimer();
       }
     }
 
-    if (streamingEnded && (_buffer.hasPending || _activeChunks.isNotEmpty)) {
+    if (streamingEnded && _buffer.hasPending) {
       if (_reduceMotion) {
-        _buffer.flushAll(_elapsed);
-        _activeChunks.clear();
-        if (_ticker.isActive) _ticker.stop();
+        _revealTimer?.cancel();
+        _revealTimer = null;
+        _waitedMs = 0;
+        _buffer.flushAll(Duration.zero);
       } else {
-        _ensureTickerRunning();
+        // 流式结束立即切到加速收尾节拍
+        _revealTimer?.cancel();
+        _revealTimer = null;
+        _scheduleRevealTimer();
       }
     }
   }
 
   @override
   void dispose() {
-    _ticker.dispose();
+    _revealTimer?.cancel();
     super.dispose();
   }
 
-  void _ensureTickerRunning() {
-    if (_reduceMotion) return;
-    if (!_ticker.isActive) {
-      _elapsed = Duration.zero;
-      _lastRevealAt = Duration.zero;
-      // 对齐已有 chunk 的时间戳到新 Ticker 零点，防止重新启动时跳变
-      for (var i = 0; i < _activeChunks.length; i++) {
-        final c = _activeChunks[i];
-        _activeChunks[i] = _GlobalChunkSpan(
-          startOffset: c.startOffset,
-          endOffset: c.endOffset,
-          revealedAt: Duration.zero,
-        );
-      }
-      _ticker.start();
-    }
-  }
-
-  void _revealOneChunk(Duration now, {required bool drainFast}) {
-    final prevLen = _buffer.visibleText.length;
-    final chunk = _buffer.revealNext(now, drainFast: drainFast);
-    if (chunk == null) return;
-
-    _lastRevealAt = now;
-    _activeChunks.add(
-      _GlobalChunkSpan(
-        startOffset: prevLen,
-        endOffset: prevLen + chunk.text.length,
-        revealedAt: now,
-      ),
-    );
-  }
-
-  void _onTick(Duration elapsed) {
-    _elapsed = elapsed;
-    var needsRebuild = _activeChunks.isNotEmpty;
-
+  void _scheduleRevealTimer() {
+    if (_reduceMotion || !_buffer.hasPending || _revealTimer != null) return;
     final interval = widget.isStreaming ? _revealInterval : _drainInterval;
-    if (_buffer.hasPending && (elapsed - _lastRevealAt) >= interval) {
-      _revealOneChunk(elapsed, drainFast: !widget.isStreaming);
-      needsRebuild = true;
-    }
+    _revealTimer = Timer(interval, () => _onRevealTick(interval));
+  }
 
-    // 清理已经完成淡入的 chunk
-    if (_activeChunks.isNotEmpty) {
-      _activeChunks.removeWhere(
-        (c) => (elapsed - c.revealedAt) >= _chunkFadeDuration,
-      );
-      needsRebuild = true;
-    }
+  void _onRevealTick(Duration elapsedStep) {
+    _revealTimer = null;
+    if (!mounted || !_buffer.hasPending) return;
 
-    if (!_buffer.hasPending && _activeChunks.isEmpty) {
-      _ticker.stop();
-    }
+    _waitedMs += elapsedStep.inMilliseconds;
+    final drainFast = !widget.isStreaming;
+    final forcePartial =
+        drainFast || _waitedMs >= _maxWaitInterval.inMilliseconds;
 
-    if (needsRebuild && mounted) {
+    final chunk = _buffer.revealNext(
+      Duration.zero,
+      drainFast: drainFast,
+      forcePartial: forcePartial,
+    );
+    if (chunk != null) {
+      _waitedMs = 0;
       setState(() {});
     }
-  }
 
-  List<ActiveParagraphChunk> _extractTailChunks(
-    String visibleText,
-    String tailBlock,
-  ) {
-    if (_activeChunks.isEmpty || tailBlock.isEmpty) return const [];
-    final trimmedLen = visibleText.trimRight().length;
-    final blockStart = (trimmedLen - tailBlock.length).clamp(0, visibleText.length);
-    final result = <ActiveParagraphChunk>[];
-
-    for (final c in _activeChunks) {
-      if (c.endOffset <= blockStart) continue;
-      final start = (c.startOffset - blockStart).clamp(0, tailBlock.length);
-      final end = (c.endOffset - blockStart).clamp(start, tailBlock.length);
-      if (end > start) {
-        result.add(
-          ActiveParagraphChunk(
-            startOffset: start,
-            endOffset: end,
-            revealedAt: c.revealedAt,
-          ),
-        );
-      }
+    if (_buffer.hasPending) {
+      _scheduleRevealTimer();
     }
-    return result;
   }
 
-  Widget _buildActiveTailBlock(
-    BuildContext context,
-    String visibleText,
-    String tailBlock,
-  ) {
+  Widget _buildActiveTailBlock(BuildContext context, String tailBlock) {
     final dc = context.dc;
-    final tailChunks = _extractTailChunks(visibleText, tailBlock);
-
-    if (isPlainStreamingParagraph(tailBlock) && tailChunks.isNotEmpty) {
+    if (isPlainStreamingParagraph(tailBlock)) {
       return GrokStreamingParagraph(
         text: tailBlock,
         style: _paragraphTextStyle(dc),
-        elapsed: _elapsed,
-        activeChunks: tailChunks,
-        chunkFadeDuration: _chunkFadeDuration,
       );
     }
 
@@ -381,7 +322,6 @@ class _MarkdownMessageViewState extends State<MarkdownMessageView>
         : tailBlock;
     return GrokActiveMarkdownBlock(
       contentSignature: tailBlock.length,
-      isStreaming: _isAnimatingStream,
       child: _MarkdownBlockChunk(data: rendered),
     );
   }
@@ -389,7 +329,7 @@ class _MarkdownMessageViewState extends State<MarkdownMessageView>
   @override
   Widget build(BuildContext context) {
     final visibleText = _buffer.visibleText;
-    final blocks = MarkdownMessageView._splitMarkdownBlocks(visibleText);
+    final blocks = _resolveBlocks(visibleText);
     final animating = _isAnimatingStream;
 
     if (blocks.isEmpty) {
@@ -404,7 +344,7 @@ class _MarkdownMessageViewState extends State<MarkdownMessageView>
       return GrokRevealBlock(
         key: const ValueKey('md_block_0'),
         animate: _hasEverStreamed && _initialBlockCount == 0,
-        child: _buildActiveTailBlock(context, visibleText, block),
+        child: _buildActiveTailBlock(context, block),
       );
     }
 
@@ -418,7 +358,7 @@ class _MarkdownMessageViewState extends State<MarkdownMessageView>
               key: ValueKey('md_block_$i'),
               animate: _hasEverStreamed && i >= _initialBlockCount,
               child: (animating && i == blocks.length - 1)
-                  ? _buildActiveTailBlock(context, visibleText, blocks[i])
+                  ? _buildActiveTailBlock(context, blocks[i])
                   : _MarkdownBlockChunk(
                       data: (animating && i == blocks.length - 1)
                           ? MarkdownMessageView._closeOpenFenceIfNeeded(blocks[i])
@@ -439,21 +379,47 @@ TextStyle _paragraphTextStyle(DontChatColors dc) => TextStyle(
       leadingDistribution: TextLeadingDistribution.even,
     );
 
-class _MarkdownBlockChunk extends StatelessWidget {
+/// 带子树缓存的 Markdown 块组件：
+/// 仅当文本内容或明暗主题发生变化时才重新解析 MarkdownBody，
+/// 彻底避免流式追加新块时前序已定型块重复解析导致的掉帧。
+class _MarkdownBlockChunk extends StatefulWidget {
   const _MarkdownBlockChunk({required this.data});
 
   final String data;
 
   @override
+  State<_MarkdownBlockChunk> createState() => _MarkdownBlockChunkState();
+}
+
+class _MarkdownBlockChunkState extends State<_MarkdownBlockChunk> {
+  String? _cachedData;
+  Brightness? _cachedBrightness;
+  Widget? _cachedBody;
+
+  @override
   Widget build(BuildContext context) {
+    final brightness = Theme.of(context).brightness;
+    if (_cachedBody != null &&
+        _cachedData == widget.data &&
+        _cachedBrightness == brightness) {
+      return _cachedBody!;
+    }
+
+    _cachedData = widget.data;
+    _cachedBrightness = brightness;
+    _cachedBody = _buildMarkdownBody(context, brightness);
+    return _cachedBody!;
+  }
+
+  Widget _buildMarkdownBody(BuildContext context, Brightness brightness) {
     final dc = context.dc;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final isDark = brightness == Brightness.dark;
     final inlineCodeBg = isDark
         ? Colors.white.withValues(alpha: 0.11)
         : Colors.black.withValues(alpha: 0.065);
 
     return MarkdownBody(
-      data: data,
+      data: widget.data,
       selectable: false, // Parent ChatSurface wraps SelectionArea globally.
       softLineBreak: true,
       onTapLink: (text, href, title) async {
@@ -720,77 +686,80 @@ class _CodeBlockCardState extends State<_CodeBlockCard> {
   @override
   Widget build(BuildContext context) {
     final dc = widget.dc;
-    return Container(
-      decoration: BoxDecoration(
-        color: dc.codeBg,
-        borderRadius: BorderRadius.circular(DontChatTokens.radiusMd),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
-            color: dc.codeHeader,
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  widget.language.isEmpty ? 'code' : widget.language,
-                  style: TextStyle(fontSize: 12, color: dc.codeTextMuted),
-                ),
-                MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: GestureDetector(
-                    onTap: _copyCode,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 9,
-                        vertical: 3,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.08),
-                        borderRadius:
-                            BorderRadius.circular(DontChatTokens.radiusBadge),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            _copied ? LucideIcons.check : LucideIcons.copy,
-                            size: 12,
-                            color: _copied ? dc.successDot : dc.codeFg,
-                          ),
-                          const SizedBox(width: 5),
-                          Text(
-                            _copied ? '已复制' : '复制',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: dc.codeFg,
+    // 独立重绘层：滚动时复用已光栅化的抗锯齿圆角代码块纹理，且点击“复制”仅局部重绘该卡片
+    return RepaintBoundary(
+      child: Container(
+        decoration: BoxDecoration(
+          color: dc.codeBg,
+          borderRadius: BorderRadius.circular(DontChatTokens.radiusMd),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
+              color: dc.codeHeader,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    widget.language.isEmpty ? 'code' : widget.language,
+                    style: TextStyle(fontSize: 12, color: dc.codeTextMuted),
+                  ),
+                  MouseRegion(
+                    cursor: SystemMouseCursors.click,
+                    child: GestureDetector(
+                      onTap: _copyCode,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.08),
+                          borderRadius:
+                              BorderRadius.circular(DontChatTokens.radiusBadge),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              _copied ? LucideIcons.check : LucideIcons.copy,
+                              size: 12,
+                              color: _copied ? dc.successDot : dc.codeFg,
                             ),
-                          ),
-                        ],
+                            const SizedBox(width: 5),
+                            Text(
+                              _copied ? '已复制' : '复制',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: dc.codeFg,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ],
-            ),
-          ),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-            child: _CodeSyntaxView(
-              code: widget.code,
-              language: widget.language,
-              baseStyle: DontChatTokens.monoStyle(
-                fontSize: 12.5,
-                height: 1.6,
-                color: dc.codeFg,
+                ],
               ),
             ),
-          ),
-        ],
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+              child: _CodeSyntaxView(
+                code: widget.code,
+                language: widget.language,
+                baseStyle: DontChatTokens.monoStyle(
+                  fontSize: 12.5,
+                  height: 1.6,
+                  color: dc.codeFg,
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -809,6 +778,11 @@ class _CodeSyntaxView extends StatelessWidget {
   final TextStyle baseStyle;
 
   static final Highlight _highlight = _createHighlight();
+
+  /// 有界 LRU 语法高亮缓存：避免长对话滚动回收再挂载代码块时在滚动帧同步重跑正则词法解析
+  static const int _maxSpanCacheEntries = 96;
+  static final LinkedHashMap<Object, TextSpan> _spanCache =
+      LinkedHashMap<Object, TextSpan>();
 
   static Highlight _createHighlight() {
     final h = Highlight();
@@ -899,12 +873,25 @@ class _CodeSyntaxView extends StatelessWidget {
     if (lang.isEmpty || _highlight.getLanguage(lang) == null) {
       return Text(code, style: baseStyle);
     }
+
+    final cacheKey = (lang, code, baseStyle);
+    final cached = _spanCache.remove(cacheKey);
+    if (cached != null) {
+      // 刷新 LRU 访问顺序
+      _spanCache[cacheKey] = cached;
+      return Text.rich(cached);
+    }
+
     try {
       final result = _highlight.highlight(code: code, language: lang);
       final renderer = TextSpanRenderer(baseStyle, _theme);
       result.render(renderer);
       final span = renderer.span;
       if (span != null) {
+        if (_spanCache.length >= _maxSpanCacheEntries) {
+          _spanCache.remove(_spanCache.keys.first);
+        }
+        _spanCache[cacheKey] = span;
         return Text.rich(span);
       }
     } catch (_) {

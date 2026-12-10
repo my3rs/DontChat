@@ -21,6 +21,8 @@ class MessageTurnWidget extends StatelessWidget {
     this.onOpenSettings,
     this.onRegenerate,
     this.onBranch,
+    this.defaultCollapseThinking = false,
+    this.autoCollapseThinkingAfterComplete = true,
   });
 
   final ChatMessage message;
@@ -31,6 +33,10 @@ class MessageTurnWidget extends StatelessWidget {
   final VoidCallback? onOpenSettings;
   final VoidCallback? onRegenerate;
   final VoidCallback? onBranch;
+  /// 是否默认折叠思考内容（开启后流式与历史消息均默认收起）。
+  final bool defaultCollapseThinking;
+  /// 是否在完成推理后自动折叠思考内容（仅在未开启默认折叠时生效）。
+  final bool autoCollapseThinkingAfterComplete;
 
   @override
   Widget build(BuildContext context) {
@@ -48,6 +54,8 @@ class MessageTurnWidget extends StatelessWidget {
       onOpenSettings: onOpenSettings,
       onRegenerate: onRegenerate,
       onBranch: onBranch,
+      defaultCollapseThinking: defaultCollapseThinking,
+      autoCollapseThinkingAfterComplete: autoCollapseThinkingAfterComplete,
     );
   }
 }
@@ -68,8 +76,15 @@ class _UserTurn extends StatefulWidget {
 }
 
 class _UserTurnState extends State<_UserTurn> {
-  bool _hovered = false;
+  /// 使用 ValueNotifier 局部驱动底部操作栏显隐，避免鼠标移入/滚过时重建气泡文本
+  final ValueNotifier<bool> _hovered = ValueNotifier<bool>(false);
   bool _copied = false;
+
+  @override
+  void dispose() {
+    _hovered.dispose();
+    super.dispose();
+  }
 
   Future<void> _copyContent() async {
     await Clipboard.setData(ClipboardData(text: widget.message.content));
@@ -90,8 +105,8 @@ class _UserTurnState extends State<_UserTurn> {
           return Align(
             alignment: Alignment.centerRight,
             child: MouseRegion(
-              onEnter: (_) => setState(() => _hovered = true),
-              onExit: (_) => setState(() => _hovered = false),
+              onEnter: (_) => _hovered.value = true,
+              onExit: (_) => _hovered.value = false,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
@@ -122,20 +137,15 @@ class _UserTurnState extends State<_UserTurn> {
                     ),
                   ),
                   const SizedBox(height: 4),
-                  IgnorePointer(
-                    ignoring: !_hovered && !_copied,
-                    child: AnimatedOpacity(
-                      opacity: (_hovered || _copied) ? 1.0 : 0.0,
-                      duration: DontChatTokens.duration(
-                        context,
-                        DontChatTokens.fastDuration,
-                      ),
-                      curve: DontChatTokens.easeOut,
+                  RepaintBoundary(
+                    child: ValueListenableBuilder<bool>(
+                      valueListenable: _hovered,
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           M3eIconButton(
-                            icon: _copied ? LucideIcons.check : LucideIcons.copy,
+                            icon:
+                                _copied ? LucideIcons.check : LucideIcons.copy,
                             tooltip: _copied ? '已复制' : '复制消息',
                             size: 28,
                             iconSize: 14,
@@ -164,6 +174,21 @@ class _UserTurnState extends State<_UserTurn> {
                           ],
                         ],
                       ),
+                      builder: (context, hovered, actionRow) {
+                        final visible = hovered || _copied;
+                        return IgnorePointer(
+                          ignoring: !visible,
+                          child: AnimatedOpacity(
+                            opacity: visible ? 1.0 : 0.0,
+                            duration: DontChatTokens.duration(
+                              context,
+                              DontChatTokens.fastDuration,
+                            ),
+                            curve: DontChatTokens.easeOut,
+                            child: actionRow,
+                          ),
+                        );
+                      },
                     ),
                   ),
                 ],
@@ -184,6 +209,8 @@ class _AssistantTurn extends StatefulWidget {
     this.onOpenSettings,
     this.onRegenerate,
     this.onBranch,
+    this.defaultCollapseThinking = false,
+    this.autoCollapseThinkingAfterComplete = true,
   });
 
   final ChatMessage message;
@@ -192,6 +219,8 @@ class _AssistantTurn extends StatefulWidget {
   final VoidCallback? onOpenSettings;
   final VoidCallback? onRegenerate;
   final VoidCallback? onBranch;
+  final bool defaultCollapseThinking;
+  final bool autoCollapseThinkingAfterComplete;
 
   @override
   State<_AssistantTurn> createState() => _AssistantTurnState();
@@ -201,36 +230,66 @@ class _AssistantTurnState extends State<_AssistantTurn> {
   bool _thinkingExpanded = false;
   bool _userToggledThinking = false;
   bool _copied = false;
-  bool _turnHovered = false;
+  /// 独立监听悬停状态，避免鼠标划过或滚动经过长回复时重建整棵 Markdown 子树
+  final ValueNotifier<bool> _turnHovered = ValueNotifier<bool>(false);
+
+  @override
+  void dispose() {
+    _turnHovered.dispose();
+    super.dispose();
+  }
 
   bool _isStreamingThinking(ChatMessage message) =>
       message.isStreaming &&
       message.thinking.isNotEmpty &&
       message.content.isEmpty;
 
+  /// 根据当前外观设置与消息阶段计算思考卡片的期望展开状态。
+  bool _resolveThinkingExpanded(ChatMessage message) {
+    if (widget.defaultCollapseThinking) return false;
+    if (_isStreamingThinking(message)) return true;
+    return !widget.autoCollapseThinkingAfterComplete;
+  }
+
   @override
   void initState() {
     super.initState();
-    _thinkingExpanded = _isStreamingThinking(widget.message);
+    _thinkingExpanded = _resolveThinkingExpanded(widget.message);
   }
 
   @override
   void didUpdateWidget(covariant _AssistantTurn oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final isStreamingThinking = _isStreamingThinking(widget.message);
     if (oldWidget.message.id != widget.message.id) {
       _userToggledThinking = false;
-      _thinkingExpanded = isStreamingThinking;
+      _thinkingExpanded = _resolveThinkingExpanded(widget.message);
       return;
     }
 
+    if (_userToggledThinking) return;
+
+    // 外观设置变更时，未手动操作过的消息实时同步折叠状态
+    final settingsChanged = oldWidget.defaultCollapseThinking !=
+            widget.defaultCollapseThinking ||
+        oldWidget.autoCollapseThinkingAfterComplete !=
+            widget.autoCollapseThinkingAfterComplete;
+    if (settingsChanged) {
+      _thinkingExpanded = _resolveThinkingExpanded(widget.message);
+      return;
+    }
+
+    final isStreamingThinking = _isStreamingThinking(widget.message);
     final wasStreamingThinking = _isStreamingThinking(oldWidget.message);
-    if (!_userToggledThinking) {
-      if (isStreamingThinking && !_thinkingExpanded) {
-        _thinkingExpanded = true;
-      } else if (wasStreamingThinking && !isStreamingThinking && _thinkingExpanded) {
-        _thinkingExpanded = false;
-      }
+    if (isStreamingThinking &&
+        !widget.defaultCollapseThinking &&
+        !_thinkingExpanded) {
+      _thinkingExpanded = true;
+    } else if (wasStreamingThinking &&
+        !isStreamingThinking &&
+        !widget.defaultCollapseThinking &&
+        widget.autoCollapseThinkingAfterComplete &&
+        _thinkingExpanded) {
+      _thinkingExpanded = false;
     }
   }
 
@@ -252,12 +311,12 @@ class _AssistantTurnState extends State<_AssistantTurn> {
   Widget build(BuildContext context) {
     final dc = context.dc;
     final msg = widget.message;
-    final showActions = _turnHovered || _copied;
     final hasError = msg.errorMessage != null && msg.errorMessage!.isNotEmpty;
+    final forceShowActions = _copied || (!msg.isStreaming && msg.isAborted);
 
     return MouseRegion(
-      onEnter: (_) => setState(() => _turnHovered = true),
-      onExit: (_) => setState(() => _turnHovered = false),
+      onEnter: (_) => _turnHovered.value = true,
+      onExit: (_) => _turnHovered.value = false,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -274,12 +333,26 @@ class _AssistantTurnState extends State<_AssistantTurn> {
             const SizedBox(height: 10),
           ],
           if (msg.toolCalls.isNotEmpty) ...[
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final tool in msg.toolCalls) _ToolPill(tool: tool),
-              ],
+            AnimatedSize(
+              duration: DontChatTokens.duration(
+                context,
+                DontChatTokens.spatialFastDuration,
+              ),
+              curve: DontChatTokens.spatialDefaultCurve,
+              alignment: Alignment.topLeft,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < msg.toolCalls.length; i++) ...[
+                    if (i > 0) const SizedBox(height: 8),
+                    _ToolPill(
+                      key: ValueKey(msg.toolCalls[i].id),
+                      tool: msg.toolCalls[i],
+                      animateEntry: msg.isStreaming,
+                    ),
+                  ],
+                ],
+              ),
             ),
             const SizedBox(height: 10),
           ],
@@ -303,6 +376,25 @@ class _AssistantTurnState extends State<_AssistantTurn> {
                 ),
               ],
             ),
+          if (!msg.isStreaming && msg.isAborted) ...[
+            if (msg.content.isNotEmpty) const SizedBox(height: 8),
+            Row(
+              key: const ValueKey('message_aborted_notice'),
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  LucideIcons.circleStop,
+                  size: 13,
+                  color: dc.textMuted,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  '已停止生成',
+                  style: TextStyle(fontSize: 12.5, color: dc.textMuted),
+                ),
+              ],
+            ),
+          ],
           if (hasError) ...[
             if (msg.content.isNotEmpty) const SizedBox(height: 12),
             _ErrorAlertCard(
@@ -319,17 +411,12 @@ class _AssistantTurnState extends State<_AssistantTurn> {
               onTap: () => widget.onOpenArtifact(msg.artifact!),
             ),
           ],
-          if (!msg.isStreaming && (msg.content.isNotEmpty || hasError)) ...[
+          if (!msg.isStreaming &&
+              (msg.content.isNotEmpty || hasError || msg.isAborted)) ...[
             const SizedBox(height: 10),
-            IgnorePointer(
-              ignoring: !showActions,
-              child: AnimatedOpacity(
-                opacity: showActions ? 1.0 : 0.0,
-                duration: DontChatTokens.duration(
-                  context,
-                  DontChatTokens.fastDuration,
-                ),
-                curve: DontChatTokens.easeOut,
+            RepaintBoundary(
+              child: ValueListenableBuilder<bool>(
+                valueListenable: _turnHovered,
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
@@ -337,7 +424,8 @@ class _AssistantTurnState extends State<_AssistantTurn> {
                       children: [
                         if (msg.content.isNotEmpty) ...[
                           M3eIconButton(
-                            icon: _copied ? LucideIcons.check : LucideIcons.copy,
+                            icon:
+                                _copied ? LucideIcons.check : LucideIcons.copy,
                             tooltip: _copied ? '已复制' : '复制回复',
                             size: 28,
                             iconSize: 14,
@@ -373,9 +461,280 @@ class _AssistantTurnState extends State<_AssistantTurn> {
                     ),
                   ],
                 ),
+                builder: (context, hovered, actionRow) {
+                  final showActions = hovered || forceShowActions;
+                  return IgnorePointer(
+                    ignoring: !showActions,
+                    child: AnimatedOpacity(
+                      opacity: showActions ? 1.0 : 0.0,
+                      duration: DontChatTokens.duration(
+                        context,
+                        DontChatTokens.fastDuration,
+                      ),
+                      curve: DontChatTokens.easeOut,
+                      child: actionRow,
+                    ),
+                  );
+                },
               ),
             ),
           ],
+        ],
+      ),
+    );
+  }
+}
+
+/// 深度思考与工具调用共用的全宽一体化折叠卡片容器。
+///
+/// 在底部锚定（`AxisDirection.up` / `reverse: true`）的聊天视口中，
+/// 用户手动展开或收起卡片时会锚定标题栏的屏幕纵向位置并同步补偿滚动偏移，
+/// 使内容自然向下展开/向上收回，避免把标题栏推离当前视野。
+class _CollapsibleSlotCard extends StatefulWidget {
+  const _CollapsibleSlotCard({
+    required this.expanded,
+    required this.onToggle,
+    required this.title,
+    required this.body,
+    this.leading,
+    this.sizeDuration = DontChatTokens.normalDuration,
+    this.sizeCurve = DontChatTokens.easeOut,
+    this.bodyKey,
+  });
+
+  final bool expanded;
+  final VoidCallback onToggle;
+  final Widget title;
+  final Widget body;
+  final Widget? leading;
+  final Duration sizeDuration;
+  final Curve sizeCurve;
+  final Key? bodyKey;
+
+  @override
+  State<_CollapsibleSlotCard> createState() => _CollapsibleSlotCardState();
+}
+
+class _CollapsibleSlotCardState extends State<_CollapsibleSlotCard>
+    with SingleTickerProviderStateMixin {
+  final GlobalKey _headerKey = GlobalKey();
+  late final AnimationController _controller;
+  late CurvedAnimation _sizeAnimation;
+
+  bool _anchoring = false;
+  bool _postFrameScheduled = false;
+  bool _finishAnchorAfterFrame = false;
+  double? _anchorHeaderTop;
+  double? _lastAnchoredPixels;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: widget.sizeDuration,
+      value: widget.expanded ? 1.0 : 0.0,
+    )
+      ..addListener(_handleAnimationTick)
+      ..addStatusListener(_handleAnimationStatus);
+    _sizeAnimation = CurvedAnimation(
+      parent: _controller,
+      curve: widget.sizeCurve,
+      reverseCurve: widget.sizeCurve.flipped,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _CollapsibleSlotCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.sizeCurve != widget.sizeCurve) {
+      _sizeAnimation.dispose();
+      _sizeAnimation = CurvedAnimation(
+        parent: _controller,
+        curve: widget.sizeCurve,
+        reverseCurve: widget.sizeCurve.flipped,
+      );
+    }
+
+    if (oldWidget.expanded != widget.expanded) {
+      final effectiveDuration =
+          DontChatTokens.duration(context, widget.sizeDuration);
+      _controller.duration = effectiveDuration;
+      if (effectiveDuration == Duration.zero) {
+        _controller.value = widget.expanded ? 1.0 : 0.0;
+        if (_anchoring) {
+          _scheduleAnchorCorrection(finishAfter: true);
+        }
+      } else if (widget.expanded) {
+        _controller.forward();
+        if (_anchoring) {
+          _scheduleAnchorCorrection();
+        }
+      } else {
+        _controller.reverse();
+        if (_anchoring) {
+          _scheduleAnchorCorrection();
+        }
+      }
+    }
+  }
+
+  void _handleTap() {
+    // 仅在 reverse: true（AxisDirection.up）视口中记录标题栏锚点，避免内容向上顶开标题
+    final scrollable = Scrollable.maybeOf(context);
+    if (scrollable != null && scrollable.axisDirection == AxisDirection.up) {
+      final headerBox =
+          _headerKey.currentContext?.findRenderObject() as RenderBox?;
+      if (headerBox != null && headerBox.hasSize) {
+        _anchoring = true;
+        _finishAnchorAfterFrame = false;
+        _anchorHeaderTop = headerBox.localToGlobal(Offset.zero).dy;
+        _lastAnchoredPixels = scrollable.position.pixels;
+      }
+    }
+    widget.onToggle();
+  }
+
+  void _handleAnimationTick() {
+    if (_anchoring) {
+      _scheduleAnchorCorrection();
+    }
+  }
+
+  void _handleAnimationStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed ||
+        status == AnimationStatus.dismissed) {
+      if (_anchoring) {
+        _scheduleAnchorCorrection(finishAfter: true);
+      }
+      if (mounted) {
+        setState(() {});
+      }
+    }
+  }
+
+  void _scheduleAnchorCorrection({bool finishAfter = false}) {
+    if (finishAfter) {
+      _finishAnchorAfterFrame = true;
+    }
+    if (_postFrameScheduled) return;
+    _postFrameScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _postFrameScheduled = false;
+      final shouldFinish = _finishAnchorAfterFrame;
+      _finishAnchorAfterFrame = false;
+      _applyAnchorCorrection(finishAfter: shouldFinish);
+    });
+  }
+
+  void _applyAnchorCorrection({required bool finishAfter}) {
+    if (!mounted || !_anchoring) return;
+    final scrollable = Scrollable.maybeOf(context);
+    final headerBox =
+        _headerKey.currentContext?.findRenderObject() as RenderBox?;
+    if (scrollable == null ||
+        scrollable.axisDirection != AxisDirection.up ||
+        headerBox == null ||
+        !headerBox.hasSize ||
+        _anchorHeaderTop == null) {
+      _stopAnchoring();
+      return;
+    }
+
+    final position = scrollable.position;
+    // 若用户在动画过程中主动滚动了视口，立即停止锚定，避免抢占滚动
+    if (_lastAnchoredPixels != null &&
+        (position.pixels - _lastAnchoredPixels!).abs() > 1.0) {
+      _stopAnchoring();
+      return;
+    }
+
+    final currentTop = headerBox.localToGlobal(Offset.zero).dy;
+    final delta = _anchorHeaderTop! - currentTop;
+    if (delta.abs() > 0.5) {
+      final target = (position.pixels + delta).clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      );
+      if ((target - position.pixels).abs() > 0.5) {
+        position.jumpTo(target);
+      }
+    }
+    _lastAnchoredPixels = position.pixels;
+
+    if (finishAfter) {
+      _stopAnchoring();
+    }
+  }
+
+  void _stopAnchoring() {
+    _anchoring = false;
+    _finishAnchorAfterFrame = false;
+    _anchorHeaderTop = null;
+    _lastAnchoredPixels = null;
+  }
+
+  @override
+  void dispose() {
+    _sizeAnimation.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dc = context.dc;
+    final showBody = widget.expanded || !_controller.isDismissed;
+    return Material(
+      color: dc.slotBg,
+      borderRadius: BorderRadius.circular(DontChatTokens.radiusMd),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          InkWell(
+            key: _headerKey,
+            onTap: _handleTap,
+            hoverColor: dc.slotHover,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
+              child: Row(
+                children: [
+                  if (widget.leading != null) ...[
+                    widget.leading!,
+                    const SizedBox(width: 8),
+                  ],
+                  Expanded(child: widget.title),
+                  const SizedBox(width: 8),
+                  AnimatedRotation(
+                    turns: widget.expanded ? 0.5 : 0,
+                    duration: DontChatTokens.duration(
+                      context,
+                      DontChatTokens.fastDuration,
+                    ),
+                    curve: DontChatTokens.spatialDefaultCurve,
+                    child: Icon(
+                      LucideIcons.chevronDown,
+                      size: 14,
+                      color: dc.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (showBody)
+            SizeTransition(
+              sizeFactor: _sizeAnimation,
+              alignment: Alignment.topCenter,
+              child: Container(
+                key: widget.bodyKey,
+                width: double.infinity,
+                padding: const EdgeInsets.fromLTRB(13, 4, 13, 12),
+                child: widget.body,
+              ),
+            ),
         ],
       ),
     );
@@ -398,100 +757,91 @@ class _ThinkingSlot extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final dc = context.dc;
-    return Container(
-      decoration: BoxDecoration(
-        color: dc.slotBg,
-        borderRadius: BorderRadius.circular(DontChatTokens.radiusMd),
+    return _CollapsibleSlotCard(
+      expanded: expanded,
+      onToggle: onToggle,
+      bodyKey: const ValueKey('thinking_detail_open'),
+      title: Text(
+        isStreaming ? '深度思考中...' : '深度思考',
+        style: TextStyle(
+          fontSize: 12.5,
+          fontWeight: FontWeight.w500,
+          color: dc.textSecondary,
+        ),
       ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          InkWell(
-            onTap: onToggle,
-            hoverColor: dc.slotHover,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      isStreaming ? '深度思考中...' : '深度思考',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w500,
-                        color: dc.textSecondary,
-                      ),
-                    ),
-                  ),
-                  AnimatedRotation(
-                    turns: expanded ? 0.5 : 0,
-                    duration: DontChatTokens.duration(
-                      context,
-                      DontChatTokens.fastDuration,
-                    ),
-                    child: Icon(
-                      LucideIcons.chevronDown,
-                      size: 14,
-                      color: dc.textSecondary,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          AnimatedSize(
-            duration:
-                DontChatTokens.duration(context, DontChatTokens.normalDuration),
-            curve: DontChatTokens.easeOut,
-            alignment: Alignment.topCenter,
-            child: expanded
-                ? Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.fromLTRB(13, 10, 13, 12),
-                    child: DefaultTextStyle.merge(
-                      style: TextStyle(
-                        fontSize: 13,
-                        height: 1.65,
-                        color: dc.textSecondary,
-                      ),
-                      child: MarkdownMessageView(
-                        data: thinking,
-                        isStreaming: isStreaming,
-                      ),
-                    ),
-                  )
-                : const SizedBox.shrink(),
-          ),
-        ],
+      body: DefaultTextStyle.merge(
+        style: TextStyle(
+          fontSize: 13,
+          height: 1.65,
+          color: dc.textSecondary,
+        ),
+        child: MarkdownMessageView(
+          data: thinking,
+          isStreaming: isStreaming,
+        ),
       ),
     );
   }
 }
 
 class _ToolPill extends StatefulWidget {
-  const _ToolPill({required this.tool});
+  const _ToolPill({
+    super.key,
+    required this.tool,
+    this.animateEntry = false,
+  });
 
   final ToolCallItem tool;
+  final bool animateEntry;
 
   @override
   State<_ToolPill> createState() => _ToolPillState();
 }
 
-class _ToolPillState extends State<_ToolPill>
-    with SingleTickerProviderStateMixin {
+class _ToolPillState extends State<_ToolPill> with TickerProviderStateMixin {
   bool _expanded = false;
-  bool _hovered = false;
   bool _reduceMotion = false;
-  AnimationController? _pulseController;
+  bool _entryCompleted = false;
+  AnimationController? _entryController;
+  AnimationController? _runningController;
+
+  @override
+  void initState() {
+    super.initState();
+    _entryCompleted = !widget.animateEntry;
+  }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
-    if (_reduceMotion != reduceMotion || _pulseController == null) {
-      _reduceMotion = reduceMotion;
-      _syncPulse();
+    final changed = _reduceMotion != reduceMotion;
+    _reduceMotion = reduceMotion;
+
+    // 首次挂载且处于流式输出时播放 M3E 轻弹上浮入场动画
+    if (!_entryCompleted && _entryController == null) {
+      if (_reduceMotion) {
+        _entryCompleted = true;
+      } else {
+        _entryController = AnimationController(
+          vsync: this,
+          duration: const Duration(milliseconds: 260),
+        )
+          ..addStatusListener((status) {
+            if (status == AnimationStatus.completed && mounted) {
+              setState(() => _entryCompleted = true);
+            }
+          })
+          ..forward();
+      }
+    } else if (changed && _reduceMotion) {
+      _entryController?.dispose();
+      _entryController = null;
+      _entryCompleted = true;
+    }
+
+    if (changed || _runningController == null) {
+      _syncRunningAnimation();
     }
   }
 
@@ -499,155 +849,269 @@ class _ToolPillState extends State<_ToolPill>
   void didUpdateWidget(covariant _ToolPill oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.tool.status != widget.tool.status) {
-      _syncPulse();
+      _syncRunningAnimation();
     }
   }
 
-  void _syncPulse() {
+  void _syncRunningAnimation() {
     if (widget.tool.status == ToolExecutionStatus.running && !_reduceMotion) {
-      _pulseController ??= AnimationController(
+      _runningController ??= AnimationController(
         vsync: this,
-        duration: const Duration(milliseconds: 900),
-      )..repeat(reverse: true);
+        duration: const Duration(milliseconds: 1400),
+      );
+      if (!_runningController!.isAnimating) {
+        _runningController!.repeat();
+      }
     } else {
-      _pulseController?.dispose();
-      _pulseController = null;
+      // 仅停止动画而不提前 dispose，确保 AnimatedSwitcher 淡出过渡帧中安全可读
+      _runningController?.stop();
     }
   }
 
   @override
   void dispose() {
-    _pulseController?.dispose();
+    _entryController?.dispose();
+    _runningController?.dispose();
     super.dispose();
+  }
+
+  Widget _buildStatusIndicator(DontChatColors dc) {
+    final tool = widget.tool;
+    Widget indicator;
+    switch (tool.status) {
+      case ToolExecutionStatus.running:
+        final dot = Container(
+          width: 7,
+          height: 7,
+          decoration: BoxDecoration(
+            color: dc.warningDot,
+            shape: BoxShape.circle,
+          ),
+        );
+        final runningCtrl = _runningController;
+        if (runningCtrl != null && !_reduceMotion) {
+          indicator = AnimatedBuilder(
+            key: const ValueKey('tool_status_running'),
+            animation: runningCtrl,
+            child: dot,
+            builder: (context, child) {
+              final wave = 0.5 - 0.5 * math.cos(runningCtrl.value * math.pi * 2);
+              return Transform.scale(
+                scale: 0.86 + 0.24 * wave,
+                child: Opacity(
+                  opacity: 0.45 + 0.55 * wave,
+                  child: child,
+                ),
+              );
+            },
+          );
+        } else {
+          indicator = SizedBox(
+            key: const ValueKey('tool_status_running'),
+            width: 14,
+            height: 14,
+            child: Center(child: dot),
+          );
+        }
+      case ToolExecutionStatus.completed:
+        indicator = Container(
+          key: const ValueKey('tool_status_completed'),
+          width: 14,
+          height: 14,
+          decoration: BoxDecoration(
+            color: dc.successDot.withValues(alpha: 0.16),
+            shape: BoxShape.circle,
+          ),
+          child: Icon(
+            LucideIcons.check,
+            size: 9.5,
+            color: dc.successDot,
+          ),
+        );
+      case ToolExecutionStatus.failed:
+        indicator = Container(
+          key: const ValueKey('tool_status_failed'),
+          width: 14,
+          height: 14,
+          decoration: BoxDecoration(
+            color: dc.dangerDot.withValues(alpha: 0.16),
+            shape: BoxShape.circle,
+          ),
+          child: Icon(
+            LucideIcons.x,
+            size: 9.5,
+            color: dc.dangerDot,
+          ),
+        );
+    }
+
+    return SizedBox(
+      width: 14,
+      height: 14,
+      child: Center(
+        child: AnimatedSwitcher(
+          duration: DontChatTokens.duration(
+            context,
+            DontChatTokens.effectsDefaultDuration,
+          ),
+          switchInCurve: DontChatTokens.easeSpring,
+          switchOutCurve: DontChatTokens.easeOut,
+          transitionBuilder: (child, anim) => FadeTransition(
+            opacity: anim,
+            child: ScaleTransition(
+              scale: Tween<double>(begin: 0.72, end: 1.0).animate(anim),
+              child: child,
+            ),
+          ),
+          child: indicator,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSummaryText(DontChatColors dc) {
+    final text = Text(
+      widget.tool.summary,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        fontSize: 12.5,
+        fontWeight: FontWeight.w500,
+        color: dc.textSecondary,
+      ),
+    );
+
+    // 运行态叠加柔和水平扫光（Shimmer），视觉传达“正在执行”
+    final runningCtrl = _runningController;
+    if (runningCtrl == null ||
+        _reduceMotion ||
+        widget.tool.status != ToolExecutionStatus.running) {
+      return text;
+    }
+
+    return AnimatedBuilder(
+      animation: runningCtrl,
+      child: text,
+      builder: (context, child) {
+        final sweep = runningCtrl.value * 2.4 - 0.7;
+        return ShaderMask(
+          blendMode: BlendMode.srcIn,
+          shaderCallback: (bounds) => LinearGradient(
+            begin: Alignment.centerLeft,
+            end: Alignment.centerRight,
+            stops: [
+              (sweep - 0.35).clamp(0.0, 1.0),
+              sweep.clamp(0.0, 1.0),
+              (sweep + 0.35).clamp(0.0, 1.0),
+            ],
+            colors: [
+              dc.textSecondary,
+              dc.textPrimary,
+              dc.textSecondary,
+            ],
+          ).createShader(bounds),
+          child: child,
+        );
+      },
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final dc = context.dc;
     final tool = widget.tool;
-    final dotColor = switch (tool.status) {
-      ToolExecutionStatus.running => dc.warningDot,
-      ToolExecutionStatus.completed => dc.successDot,
-      ToolExecutionStatus.failed => dc.dangerDot,
-    };
     final detailText = (tool.output != null && tool.output!.trim().isNotEmpty)
         ? tool.output!.trim()
         : tool.summary;
+    final statusLabel = switch (tool.status) {
+      ToolExecutionStatus.running => '运行中',
+      ToolExecutionStatus.completed => '已完成',
+      ToolExecutionStatus.failed => '执行失败',
+    };
 
-    Widget statusDot = Container(
-      width: 6,
-      height: 6,
-      decoration: BoxDecoration(
-        color: dotColor,
-        shape: BoxShape.circle,
-      ),
-    );
-    if (_pulseController != null) {
-      statusDot = FadeTransition(
-        opacity: Tween<double>(begin: 0.3, end: 1.0).animate(_pulseController!),
-        child: statusDot,
-      );
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        MouseRegion(
-          cursor: SystemMouseCursors.click,
-          onEnter: (_) => setState(() => _hovered = true),
-          onExit: (_) => setState(() => _hovered = false),
-          child: GestureDetector(
-            onTap: () => setState(() => _expanded = !_expanded),
-            child: AnimatedContainer(
-              duration:
-                  DontChatTokens.duration(context, DontChatTokens.fastDuration),
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-              decoration: BoxDecoration(
-                color: _hovered || _expanded ? dc.slotHover : dc.slotBg,
-                borderRadius: BorderRadius.circular(DontChatTokens.radiusSm),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  statusDot,
-                  const SizedBox(width: 7),
-                  Flexible(
-                    child: Text(
-                      tool.summary,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12.5, color: dc.textSecondary),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  AnimatedRotation(
-                    turns: _expanded ? 0.5 : 0,
-                    duration: DontChatTokens.duration(
-                      context,
-                      DontChatTokens.fastDuration,
-                    ),
-                    child: Icon(
-                      LucideIcons.chevronDown,
-                      size: 12,
-                      color: dc.textMuted,
-                    ),
-                  ),
-                ],
+    // 与“深度思考”统一采用全宽一体化折叠卡片
+    final Widget card = _CollapsibleSlotCard(
+      expanded: _expanded,
+      onToggle: () => setState(() => _expanded = !_expanded),
+      leading: _buildStatusIndicator(dc),
+      title: _buildSummaryText(dc),
+      sizeDuration: DontChatTokens.spatialDefaultDuration,
+      sizeCurve: DontChatTokens.spatialDefaultCurve,
+      bodyKey: const ValueKey('tool_detail_open'),
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          AnimatedSwitcher(
+            duration: DontChatTokens.duration(
+              context,
+              DontChatTokens.effectsFastDuration,
+            ),
+            child: Text(
+              '工具：${tool.name} · $statusLabel',
+              key: ValueKey('${tool.name}_$statusLabel'),
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: dc.textMuted,
               ),
             ),
           ),
-        ),
-        AnimatedSize(
-          duration:
-              DontChatTokens.duration(context, DontChatTokens.normalDuration),
-          curve: DontChatTokens.easeOut,
-          alignment: Alignment.topLeft,
-          child: _expanded
-              ? Container(
-                  width: double.infinity,
-                  margin: const EdgeInsets.only(top: 6),
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: dc.slotBg,
-                    borderRadius: BorderRadius.circular(DontChatTokens.radiusSm),
-                    border: Border.all(color: dc.dividerSoft),
+          const SizedBox(height: 6),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 180),
+            child: SingleChildScrollView(
+              child: AnimatedSwitcher(
+                duration: DontChatTokens.duration(
+                  context,
+                  DontChatTokens.effectsDefaultDuration,
+                ),
+                layoutBuilder: (currentChild, previousChildren) => Stack(
+                  alignment: Alignment.topLeft,
+                  children: [
+                    ...previousChildren,
+                    ?currentChild,
+                  ],
+                ),
+                child: Text(
+                  detailText,
+                  key: ValueKey(detailText.hashCode),
+                  style: DontChatTokens.monoStyle(
+                    fontSize: 12,
+                    height: 1.5,
+                    color: dc.textSecondary,
                   ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '工具：${tool.name} · ${switch (tool.status) {
-                          ToolExecutionStatus.running => '运行中',
-                          ToolExecutionStatus.completed => '已完成',
-                          ToolExecutionStatus.failed => '执行失败',
-                        }}',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                          color: dc.textMuted,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxHeight: 180),
-                        child: SingleChildScrollView(
-                          child: Text(
-                            detailText,
-                            style: DontChatTokens.monoStyle(
-                              fontSize: 12,
-                              height: 1.5,
-                              color: dc.textSecondary,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                )
-              : const SizedBox.shrink(),
-        ),
-      ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (_entryCompleted || _entryController == null) {
+      return card;
+    }
+
+    return AnimatedBuilder(
+      animation: _entryController!,
+      child: card,
+      builder: (context, child) {
+        final raw = _entryController!.value;
+        final opacity = DontChatTokens.effectsCurve.transform(raw);
+        final scale = 0.94 + 0.06 * DontChatTokens.easeSpring.transform(raw);
+        final dy = 6.0 * (1.0 - DontChatTokens.spatialDefaultCurve.transform(raw));
+        return Opacity(
+          opacity: opacity.clamp(0.0, 1.0),
+          child: Transform.translate(
+            offset: Offset(0, dy),
+            child: Transform.scale(
+              scale: scale,
+              alignment: Alignment.centerLeft,
+              child: child,
+            ),
+          ),
+        );
+      },
     );
   }
 }

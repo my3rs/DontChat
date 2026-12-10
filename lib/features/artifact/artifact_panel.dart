@@ -10,6 +10,7 @@ import '../../core/theme/dontchat_colors.dart';
 import '../../core/theme/dontchat_theme.dart';
 import '../../core/widgets/bento_pill_segment_bar.dart';
 import '../../core/widgets/m3e_widgets.dart';
+import '../../core/widgets/window_drag_area.dart';
 import '../../models/chat_models.dart';
 import '../../state/app_state.dart';
 
@@ -44,44 +45,57 @@ class _ArtifactPanelState extends ConsumerState<ArtifactPanel> {
         children: [
           Container(
             height: 54,
-            padding: const EdgeInsets.symmetric(horizontal: 14),
             decoration: BoxDecoration(
               border: Border(bottom: BorderSide(color: dc.dividerSoft)),
             ),
-            child: Row(
+            child: Stack(
               children: [
-                Expanded(
-                  child: Text(
-                    artifact?.title ?? 'Artifact 预览',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
-                      color: dc.textPrimary,
-                    ),
-                  ),
+                // 底层铺满预览栏头部以支持窗口拖拽，纯展示标题文本透传指针事件
+                const Positioned.fill(
+                  child: WindowDragArea(),
                 ),
-                const SizedBox(width: 8),
-                SizedBox(
-                  width: 128,
-                  child: BentoPillSegmentBar<_ArtifactMode>(
-                    selected: _mode,
-                    onChanged: (m) => setState(() => _mode = m),
-                    items: const [
-                      (_ArtifactMode.preview, '预览'),
-                      (_ArtifactMode.code, '代码'),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: IgnorePointer(
+                          child: Text(
+                            artifact?.title ?? 'Artifact 预览',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                              color: dc.textPrimary,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                        width: 128,
+                        child: BentoPillSegmentBar<_ArtifactMode>(
+                          selected: _mode,
+                          onChanged: (m) => setState(() => _mode = m),
+                          items: const [
+                            (_ArtifactMode.preview, '预览'),
+                            (_ArtifactMode.code, '代码'),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      M3eIconButton(
+                        icon: LucideIcons.x,
+                        tooltip: '关闭预览',
+                        size: 30,
+                        iconSize: 15,
+                        onPressed: ref
+                            .read(appStateProvider.notifier)
+                            .closeArtifactPanel,
+                      ),
                     ],
                   ),
-                ),
-                const SizedBox(width: 8),
-                M3eIconButton(
-                  icon: LucideIcons.x,
-                  tooltip: '关闭预览',
-                  size: 30,
-                  iconSize: 15,
-                  onPressed:
-                      ref.read(appStateProvider.notifier).closeArtifactPanel,
                 ),
               ],
             ),

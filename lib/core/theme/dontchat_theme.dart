@@ -26,7 +26,7 @@ abstract final class DontChatTokens {
 
   // Layout geometry
   static const double topBarHeight = 54;
-  static const double sidebarExpandedWidth = 276;
+  static const double sidebarExpandedWidth = 250;
   static const double sidebarCollapsedWidth = 76;
   static const double artifactPanelWidth = 420;
 

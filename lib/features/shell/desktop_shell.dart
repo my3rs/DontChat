@@ -116,40 +116,42 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
 
               return Row(
                 children: [
-                  Stack(
-                    children: [
-                      SidebarView(
-                        forceCollapsed: forceCollapseSidebar,
-                        expandedWidth: _sidebarWidth,
-                        animateWidth: !_draggingSidebar,
-                      ),
-                      if (!sidebarEffectiveCollapsed)
-                        Positioned(
-                          top: 0,
-                          bottom: 0,
-                          right: 0,
-                          width: 4,
-                          child: _SplitResizeHandle(
-                            dragging: _draggingSidebar,
-                            onDragStart: () =>
-                                setState(() => _draggingSidebar = true),
-                            onDragEnd: () =>
-                                setState(() => _draggingSidebar = false),
-                            onDragDelta: (dx) {
-                              setState(() {
-                                _sidebarWidth =
-                                    (_sidebarWidth + dx).clamp(220.0, 360.0);
-                              });
-                            },
-                            onDoubleTap: () {
-                              setState(() {
-                                _sidebarWidth =
-                                    DontChatTokens.sidebarExpandedWidth;
-                              });
-                            },
-                          ),
+                  RepaintBoundary(
+                    child: Stack(
+                      children: [
+                        SidebarView(
+                          forceCollapsed: forceCollapseSidebar,
+                          expandedWidth: _sidebarWidth,
+                          animateWidth: !_draggingSidebar,
                         ),
-                    ],
+                        if (!sidebarEffectiveCollapsed)
+                          Positioned(
+                            top: 0,
+                            bottom: 0,
+                            right: 0,
+                            width: 4,
+                            child: _SplitResizeHandle(
+                              dragging: _draggingSidebar,
+                              onDragStart: () =>
+                                  setState(() => _draggingSidebar = true),
+                              onDragEnd: () =>
+                                  setState(() => _draggingSidebar = false),
+                              onDragDelta: (dx) {
+                                setState(() {
+                                  _sidebarWidth =
+                                      (_sidebarWidth + dx).clamp(220.0, 360.0);
+                                });
+                              },
+                              onDoubleTap: () {
+                                setState(() {
+                                  _sidebarWidth =
+                                      DontChatTokens.sidebarExpandedWidth;
+                                });
+                              },
+                            ),
+                          ),
+                      ],
+                    ),
                   ),
                   Expanded(
                     child: AnimatedSwitcher(
@@ -271,16 +273,6 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                             ),
                                     ),
                                   ],
-                                ),
-                                Positioned(
-                                  top: 0,
-                                  left: 220,
-                                  right: state.artifactPanelOpen &&
-                                          !artifactAsDrawer
-                                      ? artifactWidth + 16
-                                      : 60,
-                                  height: 54,
-                                  child: const _WindowDragArea(),
                                 ),
                                 Positioned.fill(
                                   child: IgnorePointer(
@@ -407,37 +399,3 @@ class _SplitResizeHandleState extends State<_SplitResizeHandle> {
   }
 }
 
-class _WindowDragArea extends StatelessWidget {
-  const _WindowDragArea();
-
-  void _startDrag() {
-    if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
-      try {
-        WindowManager.instance.getCurrent()?.startDragging();
-      } catch (_) {}
-    }
-  }
-
-  void _toggleMaximize() {
-    if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
-      try {
-        final window = WindowManager.instance.getCurrent();
-        if (window == null) return;
-        if (window.isMaximized) {
-          window.unmaximize();
-        } else {
-          window.maximize();
-        }
-      } catch (_) {}
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.translucent,
-      onPanStart: (_) => _startDrag(),
-      onDoubleTap: _toggleMaximize,
-    );
-  }
-}
