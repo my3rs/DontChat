@@ -1,18 +1,17 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:window_manager/window_manager.dart';
 
 import '../../core/pi/pi_runtime_service.dart';
 import '../../core/theme/dontchat_colors.dart';
 import '../../core/theme/dontchat_theme.dart';
 import '../../core/widgets/bento_pill_segment_bar.dart';
 import '../../core/widgets/m3e_widgets.dart';
-import '../../core/window/settings_window_service.dart';
+import '../../core/widgets/window_drag_area.dart';
+import '../../data/network/web_search_service.dart';
 import '../../models/chat_models.dart';
 import '../../state/app_state.dart';
 import 'model_picker_dialog.dart';
@@ -113,8 +112,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                       children: [
                         SizedBox(
                           height: widget.isStandaloneWindow ? 28 : 16,
-                          child: _SettingsWindowDragArea(
-                            isStandaloneWindow: widget.isStandaloneWindow,
+                          child: WindowDragArea(
+                            isStandaloneSettingsWindow:
+                                widget.isStandaloneWindow,
                           ),
                         ),
                         Expanded(
@@ -247,8 +247,8 @@ class _SettingsNavSidebarState extends State<_SettingsNavSidebar> {
             // 为 macOS 原生红黄绿窗口控制按钮预留顶部拖动空间
             SizedBox(
               height: 44,
-              child: _SettingsWindowDragArea(
-                isStandaloneWindow: widget.isStandaloneWindow,
+              child: WindowDragArea(
+                isStandaloneSettingsWindow: widget.isStandaloneWindow,
               ),
             ),
             Padding(
@@ -612,51 +612,6 @@ class _SettingsPageHeader extends StatelessWidget {
   }
 }
 
-class _SettingsWindowDragArea extends StatelessWidget {
-  const _SettingsWindowDragArea({required this.isStandaloneWindow});
-
-  final bool isStandaloneWindow;
-
-  void _startDrag() {
-    if (isStandaloneWindow) {
-      unawaited(SettingsWindowService.instance.startDragging());
-      return;
-    }
-    if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
-      try {
-        WindowManager.instance.getCurrent()?.startDragging();
-      } catch (_) {}
-    }
-  }
-
-  void _toggleMaximize() {
-    if (isStandaloneWindow) {
-      unawaited(SettingsWindowService.instance.toggleMaximize());
-      return;
-    }
-    if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
-      try {
-        final window = WindowManager.instance.getCurrent();
-        if (window == null) return;
-        if (window.isMaximized) {
-          window.unmaximize();
-        } else {
-          window.maximize();
-        }
-      } catch (_) {}
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.translucent,
-      onPanStart: (_) => _startDrag(),
-      onDoubleTap: _toggleMaximize,
-    );
-  }
-}
-
 // ============================================================================
 // Tab 1: 通用设置
 // ============================================================================
@@ -693,7 +648,7 @@ class _GeneralTab extends StatelessWidget {
       children: [
         const _SettingsPageHeader(
           title: '通用',
-          subtitle: '配置会话标题与日常使用偏好',
+          subtitle: '配置会话标题、联网搜索与日常使用偏好',
         ),
         const M3eSectionHeader(
           title: '对话标题',
@@ -786,7 +741,307 @@ class _GeneralTab extends StatelessWidget {
             ),
           ],
         ),
+        const SizedBox(height: 22),
+        _WebSearchSettingsSection(
+          state: state,
+          notifier: notifier,
+        ),
       ],
+    );
+  }
+}
+
+/// 通用设置页中的「联网搜索」配置区块：
+/// 支持免 Key 开箱即用，也支持填写不同搜索引擎的 API Key 或自建 SearXNG 地址。
+class _WebSearchSettingsSection extends ConsumerStatefulWidget {
+  const _WebSearchSettingsSection({
+    required this.state,
+    required this.notifier,
+  });
+
+  final AppState state;
+  final AppStateNotifier notifier;
+
+  @override
+  ConsumerState<_WebSearchSettingsSection> createState() =>
+      _WebSearchSettingsSectionState();
+}
+
+class _WebSearchSettingsSectionState
+    extends ConsumerState<_WebSearchSettingsSection> {
+  final Map<WebSearchProvider, TextEditingController> _keyControllers = {};
+  final Map<WebSearchProvider, bool> _obscureKeys = {};
+  late final TextEditingController _searxngController;
+
+  bool _testing = false;
+  WebSearchProbeResult? _probeResult;
+
+  static const _keyProviders = [
+    WebSearchProvider.tavily,
+    WebSearchProvider.brave,
+    WebSearchProvider.serper,
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    final cfg = widget.state.webSearchConfig;
+    for (final p in _keyProviders) {
+      _keyControllers[p] = TextEditingController(text: cfg.apiKeyFor(p));
+      _obscureKeys[p] = true;
+    }
+    _searxngController = TextEditingController(text: cfg.searxngBaseUrl);
+  }
+
+  @override
+  void didUpdateWidget(covariant _WebSearchSettingsSection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final cfg = widget.state.webSearchConfig;
+    for (final p in _keyProviders) {
+      final ctrl = _keyControllers[p]!;
+      final next = cfg.apiKeyFor(p);
+      if (ctrl.text.trim() != next) {
+        ctrl.text = next;
+      }
+    }
+    if (_searxngController.text.trim() != cfg.searxngBaseUrl.trim()) {
+      _searxngController.text = cfg.searxngBaseUrl;
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final ctrl in _keyControllers.values) {
+      ctrl.dispose();
+    }
+    _searxngController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _runTest() async {
+    if (_testing) return;
+    setState(() {
+      _testing = true;
+      _probeResult = null;
+    });
+    final service = ref.read(webSearchServiceProvider);
+    final result = await service.testConnection(widget.state.webSearchConfig);
+    if (!mounted) return;
+    setState(() {
+      _testing = false;
+      _probeResult = result;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dc = context.dc;
+    final enabled = widget.state.webSearchEnabled;
+    final config = widget.state.webSearchConfig;
+    final selected = config.provider;
+    final missingSelectedConfig =
+        selected != WebSearchProvider.auto && !config.isConfigured(selected);
+
+    final visibleKeyProviders = selected.requiresApiKey
+        ? [selected]
+        : (selected == WebSearchProvider.auto
+            ? _keyProviders
+            : const <WebSearchProvider>[]);
+    final showSearxngField = selected == WebSearchProvider.searxng ||
+        selected == WebSearchProvider.auto;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const M3eSectionHeader(
+          title: '联网搜索',
+          subtitle: '未填 Key 时默认使用内置免 Key 检索，也可配置专属搜索引擎 Key 提升稳定性',
+        ),
+        M3eSettingsGroup(
+          itemSpacing: 4,
+          children: [
+            M3eSettingsItem(
+              title: '启用联网搜索',
+              subtitle: '开启后模型可按需调用联网搜索与网页抓取工具（与输入框按钮同步）',
+              trailing: M3eSwitch(
+                key: const ValueKey('settings_web_search_switch'),
+                value: enabled,
+                label: '启用联网搜索',
+                onChanged: widget.notifier.setWebSearchEnabled,
+              ),
+            ),
+            M3eSettingsItem(
+              title: '首选搜索引擎',
+              subtitle: missingSelectedConfig
+                  ? '尚未配置 ${selected.label}，当前自动回落至：${config.effectiveEngineLabel}'
+                  : '当前实际生效：${config.effectiveEngineLabel}',
+              enabled: enabled,
+              trailing: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 230),
+                child: Container(
+                  height: 34,
+                  padding: const EdgeInsets.symmetric(horizontal: 11),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: dc.slotBg,
+                    borderRadius:
+                        BorderRadius.circular(DontChatTokens.radiusSm),
+                  ),
+                  child: DropdownButtonHideUnderline(
+                    child: DropdownButton<WebSearchProvider>(
+                      key: const ValueKey('web_search_provider_dropdown'),
+                      value: selected,
+                      isExpanded: true,
+                      isDense: true,
+                      dropdownColor: dc.cardBg,
+                      borderRadius:
+                          BorderRadius.circular(DontChatTokens.radiusMd),
+                      icon: Icon(
+                        LucideIcons.chevronDown,
+                        size: 14,
+                        color: dc.textMuted,
+                      ),
+                      style: TextStyle(fontSize: 12.5, color: dc.textPrimary),
+                      items: [
+                        for (final p in WebSearchProvider.values)
+                          DropdownMenuItem<WebSearchProvider>(
+                            value: p,
+                            child: Text(
+                              p.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                      ],
+                      onChanged: enabled
+                          ? (value) {
+                              if (value != null) {
+                                widget.notifier.setWebSearchProvider(value);
+                                setState(() => _probeResult = null);
+                              }
+                            }
+                          : null,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            for (final provider in visibleKeyProviders)
+              _buildApiKeyItem(
+                context: context,
+                provider: provider,
+                enabled: enabled,
+              ),
+            if (showSearxngField)
+              _buildSearxngItem(context: context, enabled: enabled),
+            M3eSettingsItem(
+              title: '连通性测试',
+              subtitle: _probeResult?.message ??
+                  '验证当前生效引擎（${config.effectiveEngineLabel}）是否可正常返回结果',
+              enabled: enabled,
+              trailing: M3ePillButton(
+                key: const ValueKey('web_search_test_button'),
+                label: _testing ? '测试中...' : '测试连接',
+                icon: LucideIcons.wifi,
+                variant: M3eButtonVariant.surface,
+                onPressed: (!enabled || _testing) ? null : _runTest,
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildApiKeyItem({
+    required BuildContext context,
+    required WebSearchProvider provider,
+    required bool enabled,
+  }) {
+    final dc = context.dc;
+    final ctrl = _keyControllers[provider]!;
+    final obscured = _obscureKeys[provider] ?? true;
+
+    return M3eSettingsItem(
+      title: '${provider.label} API Key',
+      subtitle: provider.description,
+      enabled: enabled,
+      bottom: SizedBox(
+        height: 36,
+        child: TextField(
+          key: ValueKey('web_search_key_${provider.name}'),
+          controller: ctrl,
+          enabled: enabled,
+          obscureText: obscured,
+          style: TextStyle(fontSize: 12.5, color: dc.textPrimary),
+          decoration: InputDecoration(
+            isDense: true,
+            hintText: '${provider.apiKeyHint}（留空则不启用）',
+            hintStyle: TextStyle(fontSize: 12, color: dc.textMuted),
+            filled: true,
+            fillColor: dc.slotBg,
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 11,
+              vertical: 9,
+            ),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(DontChatTokens.radiusSm),
+              borderSide: BorderSide.none,
+            ),
+            suffixIcon: IconButton(
+              tooltip: obscured ? '显示 Key' : '隐藏 Key',
+              icon: Icon(
+                obscured ? LucideIcons.eye : LucideIcons.eyeOff,
+                size: 14,
+                color: dc.textMuted,
+              ),
+              onPressed: enabled
+                  ? () => setState(() => _obscureKeys[provider] = !obscured)
+                  : null,
+            ),
+          ),
+          onChanged: (val) {
+            unawaited(widget.notifier.setWebSearchApiKey(provider, val));
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSearxngItem({
+    required BuildContext context,
+    required bool enabled,
+  }) {
+    final dc = context.dc;
+    return M3eSettingsItem(
+      title: 'SearXNG 实例地址',
+      subtitle: WebSearchProvider.searxng.description,
+      enabled: enabled,
+      bottom: SizedBox(
+        height: 36,
+        child: TextField(
+          key: const ValueKey('web_search_searxng_url'),
+          controller: _searxngController,
+          enabled: enabled,
+          style: TextStyle(fontSize: 12.5, color: dc.textPrimary),
+          decoration: InputDecoration(
+            isDense: true,
+            hintText: 'https://search.example.com（留空则不启用）',
+            hintStyle: TextStyle(fontSize: 12, color: dc.textMuted),
+            filled: true,
+            fillColor: dc.slotBg,
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 11,
+              vertical: 9,
+            ),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(DontChatTokens.radiusSm),
+              borderSide: BorderSide.none,
+            ),
+          ),
+          onChanged: widget.notifier.setWebSearchSearxngBaseUrl,
+        ),
+      ),
     );
   }
 }
@@ -1499,8 +1754,8 @@ class _ModelsTabState extends State<_ModelsTab> {
         children: [
           SizedBox(
             height: widget.isStandaloneWindow ? 28 : 14,
-            child: _SettingsWindowDragArea(
-              isStandaloneWindow: widget.isStandaloneWindow,
+            child: WindowDragArea(
+              isStandaloneSettingsWindow: widget.isStandaloneWindow,
             ),
           ),
           Padding(
@@ -1890,8 +2145,8 @@ class _ModelsTabState extends State<_ModelsTab> {
                 children: [
                   SizedBox(
                     height: widget.isStandaloneWindow ? 28 : 14,
-                    child: _SettingsWindowDragArea(
-                      isStandaloneWindow: widget.isStandaloneWindow,
+                    child: WindowDragArea(
+                      isStandaloneSettingsWindow: widget.isStandaloneWindow,
                     ),
                   ),
                   Expanded(
@@ -2658,6 +2913,38 @@ class _AppearanceTab extends StatelessWidget {
                     ],
                   ),
                 ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 22),
+        const M3eSectionHeader(
+          title: '思考内容',
+          subtitle: '控制推理模型思考过程的默认展开与折叠行为',
+        ),
+        M3eSettingsGroup(
+          itemSpacing: 4,
+          children: [
+            M3eSettingsItem(
+              title: '默认折叠思考内容',
+              subtitle: '开启后流式思考与历史消息均默认收起，点击可手动展开',
+              trailing: M3eSwitch(
+                value: state.defaultCollapseThinking,
+                label: '默认折叠思考内容',
+                onChanged: notifier.setDefaultCollapseThinking,
+              ),
+            ),
+            M3eSettingsItem(
+              title: '完成推理后自动折叠思考内容',
+              subtitle: '推理过程中展开展示，完成后自动收起（未开启默认折叠时生效）',
+              enabled: !state.defaultCollapseThinking,
+              trailing: M3eSwitch(
+                value: state.autoCollapseThinkingAfterComplete,
+                label: '完成推理后自动折叠思考内容',
+                enabled: !state.defaultCollapseThinking,
+                onChanged: state.defaultCollapseThinking
+                    ? null
+                    : notifier.setAutoCollapseThinkingAfterComplete,
               ),
             ),
           ],

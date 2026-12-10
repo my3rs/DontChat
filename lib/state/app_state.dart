@@ -10,6 +10,7 @@ import '../core/window/settings_window_service.dart';
 import '../data/database/dontchat_database.dart';
 import '../data/network/provider_probe_service.dart';
 import '../data/network/title_generation_service.dart';
+import '../data/network/web_search_service.dart';
 import '../data/security/secure_key_store.dart';
 import '../models/chat_models.dart';
 
@@ -25,7 +26,6 @@ class AppState {
     required this.sidebarCollapsed,
     required this.mainViewMode,
     required this.settingsTab,
-    required this.threadFilter,
     required this.searchQuery,
     required this.ftsMatchedThreadIds,
     required this.threads,
@@ -50,13 +50,16 @@ class AppState {
     this.titleGenerationTiming = TitleGenerationTiming.firstMessage,
     this.thinkingLevel = ThinkingLevel.medium,
     this.lastActiveThinkingLevel = ThinkingLevel.medium,
+    this.defaultCollapseThinking = false,
+    this.autoCollapseThinkingAfterComplete = true,
+    this.webSearchEnabled = true,
+    this.webSearchConfig = const WebSearchConfig(),
   });
 
   final ThemeMode themeMode;
   final bool sidebarCollapsed;
   final MainViewMode mainViewMode;
   final SettingsTab settingsTab;
-  final ThreadFilter threadFilter;
   final String searchQuery;
   final Set<String> ftsMatchedThreadIds;
   final List<ConversationThread> threads;
@@ -81,6 +84,14 @@ class AppState {
   final TitleGenerationTiming titleGenerationTiming;
   final ThinkingLevel thinkingLevel;
   final ThinkingLevel lastActiveThinkingLevel;
+  /// 是否默认折叠思考内容。
+  final bool defaultCollapseThinking;
+  /// 是否在完成推理后自动折叠思考内容。
+  final bool autoCollapseThinkingAfterComplete;
+  /// 是否开启联网搜索（全局持久化）。
+  final bool webSearchEnabled;
+  /// 联网搜索引擎与 API Key 配置。
+  final WebSearchConfig webSearchConfig;
 
   ConversationThread get activeThread => threads.firstWhere(
         (t) => t.id == activeThreadId,
@@ -100,17 +111,13 @@ class AppState {
 
   List<ConversationThread> get filteredThreads {
     final q = searchQuery.trim().toLowerCase();
+    if (q.isEmpty) return threads;
     return threads.where((t) {
-      if (threadFilter == ThreadFilter.favorited && !t.favorited) return false;
-      if (threadFilter == ThreadFilter.agent && !t.agentEnabled) return false;
-      if (q.isNotEmpty) {
-        if (ftsMatchedThreadIds.contains(t.id)) return true;
-        final matchTitle = t.title.toLowerCase().contains(q);
-        final matchMsg =
-            t.messages.any((m) => m.content.toLowerCase().contains(q));
-        return matchTitle || matchMsg;
-      }
-      return true;
+      if (ftsMatchedThreadIds.contains(t.id)) return true;
+      final matchTitle = t.title.toLowerCase().contains(q);
+      final matchMsg =
+          t.messages.any((m) => m.content.toLowerCase().contains(q));
+      return matchTitle || matchMsg;
     }).toList();
   }
 
@@ -122,7 +129,6 @@ class AppState {
     bool? sidebarCollapsed,
     MainViewMode? mainViewMode,
     SettingsTab? settingsTab,
-    ThreadFilter? threadFilter,
     String? searchQuery,
     Set<String>? ftsMatchedThreadIds,
     List<ConversationThread>? threads,
@@ -155,13 +161,16 @@ class AppState {
     TitleGenerationTiming? titleGenerationTiming,
     ThinkingLevel? thinkingLevel,
     ThinkingLevel? lastActiveThinkingLevel,
+    bool? defaultCollapseThinking,
+    bool? autoCollapseThinkingAfterComplete,
+    bool? webSearchEnabled,
+    WebSearchConfig? webSearchConfig,
   }) {
     return AppState(
       themeMode: themeMode ?? this.themeMode,
       sidebarCollapsed: sidebarCollapsed ?? this.sidebarCollapsed,
       mainViewMode: mainViewMode ?? this.mainViewMode,
       settingsTab: settingsTab ?? this.settingsTab,
-      threadFilter: threadFilter ?? this.threadFilter,
       searchQuery: searchQuery ?? this.searchQuery,
       ftsMatchedThreadIds: ftsMatchedThreadIds ?? this.ftsMatchedThreadIds,
       threads: threads ?? this.threads,
@@ -198,6 +207,12 @@ class AppState {
       thinkingLevel: thinkingLevel ?? this.thinkingLevel,
       lastActiveThinkingLevel:
           lastActiveThinkingLevel ?? this.lastActiveThinkingLevel,
+      defaultCollapseThinking:
+          defaultCollapseThinking ?? this.defaultCollapseThinking,
+      autoCollapseThinkingAfterComplete: autoCollapseThinkingAfterComplete ??
+          this.autoCollapseThinkingAfterComplete,
+      webSearchEnabled: webSearchEnabled ?? this.webSearchEnabled,
+      webSearchConfig: webSearchConfig ?? this.webSearchConfig,
     );
   }
 }
@@ -222,6 +237,10 @@ final titleGenerationServiceProvider = Provider<TitleGenerationService>((ref) {
   return TitleGenerationService();
 });
 
+final webSearchServiceProvider = Provider<WebSearchService>((ref) {
+  return WebSearchService();
+});
+
 final appStateProvider = NotifierProvider<AppStateNotifier, AppState>(
   AppStateNotifier.new,
 );
@@ -240,10 +259,17 @@ class AppStateNotifier extends Notifier<AppState> {
   String? _runningThreadId;
   String? _runningWorkingDir;
   bool? _runningToolsEnabled;
+  bool? _runningWebSearchEnabled;
+  int _runningWebSearchSignature = 0;
   final Set<String> _deletedBuiltinProviderIds = {};
   int _runningProvidersSignature = 0;
   int _modelUidSeq = 0;
   int _branchSeq = 0;
+  int _generationSeq = 0;
+  int? _activeGenerationId;
+  String? _activeGenerationThreadId;
+  String? _activeGenerationMessageId;
+  bool _ignoreEventsUntilAgentEnd = false;
 
   String _nextModelUid() =>
       'm_${DateTime.now().microsecondsSinceEpoch}_${++_modelUidSeq}';
@@ -319,7 +345,6 @@ class AppStateNotifier extends Notifier<AppState> {
       sidebarCollapsed: false,
       mainViewMode: MainViewMode.chat,
       settingsTab: SettingsTab.models,
-      threadFilter: ThreadFilter.all,
       searchQuery: '',
       ftsMatchedThreadIds: const {},
       threads: [emptyThread],
@@ -410,6 +435,21 @@ class AppStateNotifier extends Notifier<AppState> {
         orElse: () => ThemeMode.light,
       );
       state = state.copyWith(themeMode: mode);
+    }
+
+    // 恢复思考内容折叠显示设置
+    final defaultCollapseStr = await db.getKv('default_collapse_thinking');
+    final autoCollapseStr =
+        await db.getKv('auto_collapse_thinking_after_complete');
+    if (defaultCollapseStr != null || autoCollapseStr != null) {
+      state = state.copyWith(
+        defaultCollapseThinking: defaultCollapseStr == null
+            ? state.defaultCollapseThinking
+            : defaultCollapseStr == 'true',
+        autoCollapseThinkingAfterComplete: autoCollapseStr == null
+            ? state.autoCollapseThinkingAfterComplete
+            : autoCollapseStr == 'true',
+      );
     }
 
     // Restore deleted built-in provider IDs so deleted defaults stay deleted
@@ -567,6 +607,28 @@ class AppStateNotifier extends Notifier<AppState> {
       }
     }
 
+    // 恢复联网搜索开关与搜索引擎配置（API Key 存于安全密钥库）
+    final webSearchEnabledStr = await db.getKv('web_search_enabled');
+    final webSearchProviderStr = await db.getKv('web_search_provider');
+    final webSearchSearxngUrl =
+        (await db.getKv('web_search_searxng_url')) ?? '';
+    final webSearchApiKeys = <WebSearchProvider, String>{};
+    for (final provider in const [
+      WebSearchProvider.tavily,
+      WebSearchProvider.brave,
+      WebSearchProvider.serper,
+    ]) {
+      final key = await keyStore.readApiKey(provider.keyStoreId);
+      if (key != null && key.trim().isNotEmpty) {
+        webSearchApiKeys[provider] = key.trim();
+      }
+    }
+    final restoredWebSearchConfig = WebSearchConfig(
+      provider: WebSearchProvider.fromName(webSearchProviderStr),
+      apiKeys: webSearchApiKeys,
+      searxngBaseUrl: webSearchSearxngUrl.trim(),
+    );
+
     state = state.copyWith(
       autoGenerateTitle: autoTitleStr == null
           ? state.autoGenerateTitle
@@ -575,6 +637,10 @@ class AppStateNotifier extends Notifier<AppState> {
       clearTitleModelKey: normalizedTitleModelKey == null,
       titleGenerationTiming: restoredTiming,
       mcpServers: restoredMcpServers,
+      webSearchEnabled: webSearchEnabledStr == null
+          ? state.webSearchEnabled
+          : webSearchEnabledStr != 'false',
+      webSearchConfig: restoredWebSearchConfig,
     );
   }
 
@@ -690,6 +756,8 @@ class AppStateNotifier extends Notifier<AppState> {
     final pi = ref.read(piRuntimeServiceProvider);
     final desiredThreadId = state.activeThread.id;
     final desiredTools = state.activeThread.agentEnabled;
+    final desiredWebSearch = state.webSearchEnabled;
+    final desiredWebSearchSig = state.webSearchConfig.configSignature;
     // 仅对话模式下不挂载自定义工作目录，避免底层进程关联到用户项目目录
     final desiredDir =
         desiredTools ? state.activeThread.workingDirectory : null;
@@ -700,6 +768,8 @@ class AppStateNotifier extends Notifier<AppState> {
         _runningThreadId == desiredThreadId &&
         _runningWorkingDir == desiredDir &&
         _runningToolsEnabled == desiredTools &&
+        _runningWebSearchEnabled == desiredWebSearch &&
+        _runningWebSearchSignature == desiredWebSearchSig &&
         _runningProvidersSignature == providersSig) {
       return true;
     }
@@ -710,10 +780,15 @@ class AppStateNotifier extends Notifier<AppState> {
         env[p.apiKeyEnvVar] = p.apiKey.trim();
       }
     }
+    if (desiredWebSearch) {
+      env.addAll(state.webSearchConfig.toPiEnvironment());
+    }
 
     _runningThreadId = desiredThreadId;
     _runningWorkingDir = desiredDir;
     _runningToolsEnabled = desiredTools;
+    _runningWebSearchEnabled = desiredWebSearch;
+    _runningWebSearchSignature = desiredWebSearchSig;
     _runningProvidersSignature = providersSig;
 
     return pi.start(
@@ -721,6 +796,7 @@ class AppStateNotifier extends Notifier<AppState> {
       modelSpec: state.activeModel?.piModelSpec,
       thinkingLevel: state.thinkingLevel.piValue,
       enableTools: desiredTools,
+      enableWebSearch: desiredWebSearch,
       providers: state.providers,
       extraEnvironment: env,
       appendSystemPrompt: buildPriorHistoryPrompt(priorMessages),
@@ -741,6 +817,33 @@ class AppStateNotifier extends Notifier<AppState> {
             topic: 'theme',
             themeModeName: mode.name,
           );
+    }());
+  }
+
+  /// 设置是否默认折叠思考内容，并持久化及同步到其他窗口。
+  void setDefaultCollapseThinking(bool value) {
+    if (state.defaultCollapseThinking == value) return;
+    state = state.copyWith(defaultCollapseThinking: value);
+    unawaited(() async {
+      await _db?.setKv('default_collapse_thinking', value.toString());
+      await ref
+          .read(settingsWindowServiceProvider)
+          .broadcastSync(topic: 'appearance');
+    }());
+  }
+
+  /// 设置是否在完成推理后自动折叠思考内容，并持久化及同步到其他窗口。
+  void setAutoCollapseThinkingAfterComplete(bool value) {
+    if (state.autoCollapseThinkingAfterComplete == value) return;
+    state = state.copyWith(autoCollapseThinkingAfterComplete: value);
+    unawaited(() async {
+      await _db?.setKv(
+        'auto_collapse_thinking_after_complete',
+        value.toString(),
+      );
+      await ref
+          .read(settingsWindowServiceProvider)
+          .broadcastSync(topic: 'appearance');
     }());
   }
 
@@ -784,10 +887,6 @@ class AppStateNotifier extends Notifier<AppState> {
 
   void setSettingsTab(SettingsTab tab) {
     state = state.copyWith(settingsTab: tab, clearProbeStatusMessage: true);
-  }
-
-  void setThreadFilter(ThreadFilter filter) {
-    state = state.copyWith(threadFilter: filter);
   }
 
   void setSearchQuery(String query) {
@@ -1636,6 +1735,76 @@ class AppStateNotifier extends Notifier<AppState> {
     }());
   }
 
+  /// 切换联网搜索总开关，并持久化。
+  void toggleWebSearch() => setWebSearchEnabled(!state.webSearchEnabled);
+
+  /// 设置联网搜索总开关，并持久化及同步到其他窗口。
+  void setWebSearchEnabled(bool enabled) {
+    if (state.webSearchEnabled == enabled) return;
+    state = state.copyWith(webSearchEnabled: enabled);
+    unawaited(() async {
+      await _db?.setKv('web_search_enabled', enabled ? 'true' : 'false');
+      await ref
+          .read(settingsWindowServiceProvider)
+          .broadcastSync(topic: 'web_search');
+    }());
+  }
+
+  /// 设置首选联网搜索引擎，并持久化及跨窗口同步。
+  void setWebSearchProvider(WebSearchProvider provider) {
+    if (state.webSearchConfig.provider == provider) return;
+    state = state.copyWith(
+      webSearchConfig: state.webSearchConfig.copyWith(provider: provider),
+    );
+    unawaited(() async {
+      await _db?.setKv('web_search_provider', provider.name);
+      await ref
+          .read(settingsWindowServiceProvider)
+          .broadcastSync(topic: 'web_search');
+    }());
+  }
+
+  /// 设置指定搜索引擎的 API Key（存入系统安全密钥库，不写入明文数据库）。
+  Future<void> setWebSearchApiKey(
+    WebSearchProvider provider,
+    String apiKey,
+  ) async {
+    if (!provider.requiresApiKey) return;
+    final trimmed = apiKey.trim();
+    final nextKeys = Map<WebSearchProvider, String>.from(
+      state.webSearchConfig.apiKeys,
+    );
+    if (trimmed.isEmpty) {
+      nextKeys.remove(provider);
+    } else {
+      nextKeys[provider] = trimmed;
+    }
+    state = state.copyWith(
+      webSearchConfig: state.webSearchConfig.copyWith(apiKeys: nextKeys),
+    );
+    final keyStore = ref.read(secureKeyStoreProvider);
+    await keyStore.writeApiKey(provider.keyStoreId, trimmed);
+    await ref
+        .read(settingsWindowServiceProvider)
+        .broadcastSync(topic: 'web_search');
+  }
+
+  /// 设置自建 SearXNG 实例地址，并持久化及跨窗口同步。
+  void setWebSearchSearxngBaseUrl(String baseUrl) {
+    final normalized = baseUrl.trim();
+    if (state.webSearchConfig.searxngBaseUrl == normalized) return;
+    state = state.copyWith(
+      webSearchConfig:
+          state.webSearchConfig.copyWith(searxngBaseUrl: normalized),
+    );
+    unawaited(() async {
+      await _db?.setKv('web_search_searxng_url', normalized);
+      await ref
+          .read(settingsWindowServiceProvider)
+          .broadcastSync(topic: 'web_search');
+    }());
+  }
+
   static bool shouldTriggerTitleGeneration({
     required bool autoGenerateTitle,
     required TitleGenerationTiming timing,
@@ -1811,8 +1980,10 @@ class AppStateNotifier extends Notifier<AppState> {
     }
 
     if (state.activeModel == null) {
-      _updateLastAssistantMessage(
-        (m) => m.copyWith(
+      _updateTargetAssistantMessage(
+        threadId: updatedThread.id,
+        messageId: assistantMsg.id,
+        updater: (m) => m.copyWith(
           isStreaming: false,
           errorMessage: '尚未选择可用模型，请先在「设置 → 模型」中配置 API Key 并刷新或添加模型。',
         ),
@@ -1821,10 +1992,16 @@ class AppStateNotifier extends Notifier<AppState> {
       return;
     }
 
+    final genId = _beginGeneration(updatedThread.id, assistantMsg.id);
     final ok = await ensurePiRunning(priorMessages: active.messages);
+    // 若在引擎启动期间用户主动中止或开启了新一轮生成，则不再下发 prompt
+    if (!ref.mounted || _activeGenerationId != genId) return;
     if (!ok) {
-      _updateLastAssistantMessage(
-        (m) => m.copyWith(
+      _finishGeneration();
+      _updateTargetAssistantMessage(
+        threadId: updatedThread.id,
+        messageId: assistantMsg.id,
+        updater: (m) => m.copyWith(
           isStreaming: false,
           errorMessage: state.piError ??
               'Pi RPC 引擎尚未就绪。请先在设置页配置 API Key，或运行 scripts/fetch_pi_binary.sh 内置 pi 二进制。',
@@ -1837,8 +2014,11 @@ class AppStateNotifier extends Notifier<AppState> {
     try {
       ref.read(piRuntimeServiceProvider).sendPrompt(piPrompt);
     } catch (e) {
-      _updateLastAssistantMessage(
-        (m) => m.copyWith(
+      _finishGeneration();
+      _updateTargetAssistantMessage(
+        threadId: updatedThread.id,
+        messageId: assistantMsg.id,
+        updater: (m) => m.copyWith(
           isStreaming: false,
           errorMessage: '发送指令到 Pi 引擎失败：$e',
         ),
@@ -1886,8 +2066,10 @@ class AppStateNotifier extends Notifier<AppState> {
     await _db?.upsertThreadWithMessages(updatedThread);
 
     if (state.activeModel == null) {
-      _updateLastAssistantMessage(
-        (m) => m.copyWith(
+      _updateTargetAssistantMessage(
+        threadId: updatedThread.id,
+        messageId: assistantMsg.id,
+        updater: (m) => m.copyWith(
           isStreaming: false,
           errorMessage: '尚未选择可用模型，请先在「设置 → 模型」中配置 API Key 并刷新或添加模型。',
         ),
@@ -1896,13 +2078,19 @@ class AppStateNotifier extends Notifier<AppState> {
       return;
     }
 
+    final genId = _beginGeneration(updatedThread.id, assistantMsg.id);
     final ok = await ensurePiRunning(
       forceRestart: true,
       priorMessages: keptMessages.sublist(0, userIndex),
     );
+    // 若在引擎重启期间用户主动中止或开启了新一轮生成，则不再下发 prompt
+    if (!ref.mounted || _activeGenerationId != genId) return;
     if (!ok) {
-      _updateLastAssistantMessage(
-        (m) => m.copyWith(
+      _finishGeneration();
+      _updateTargetAssistantMessage(
+        threadId: updatedThread.id,
+        messageId: assistantMsg.id,
+        updater: (m) => m.copyWith(
           isStreaming: false,
           errorMessage: state.piError ??
               'Pi RPC 引擎尚未就绪。请先在设置页配置 API Key，或运行 scripts/fetch_pi_binary.sh 内置 pi 二进制。',
@@ -1915,8 +2103,11 @@ class AppStateNotifier extends Notifier<AppState> {
     try {
       ref.read(piRuntimeServiceProvider).sendPrompt(userMsg.content);
     } catch (e) {
-      _updateLastAssistantMessage(
-        (m) => m.copyWith(
+      _finishGeneration();
+      _updateTargetAssistantMessage(
+        threadId: updatedThread.id,
+        messageId: assistantMsg.id,
+        updater: (m) => m.copyWith(
           isStreaming: false,
           errorMessage: '重新生成失败：$e',
         ),
@@ -1925,19 +2116,100 @@ class AppStateNotifier extends Notifier<AppState> {
     }
   }
 
+  /// 启动新一轮流式生成追踪，返回本次生成的唯一代际编号。
+  int _beginGeneration(String threadId, String messageId) {
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    _pendingTextDelta.clear();
+    _pendingThinkingDelta.clear();
+    final genId = ++_generationSeq;
+    _activeGenerationId = genId;
+    _activeGenerationThreadId = threadId;
+    _activeGenerationMessageId = messageId;
+    _ignoreEventsUntilAgentEnd = false;
+    return genId;
+  }
+
+  /// 结束当前流式生成追踪。
+  void _finishGeneration() {
+    _activeGenerationId = null;
+    _activeGenerationThreadId = null;
+    _activeGenerationMessageId = null;
+  }
+
+  /// 主动中止当前正在进行的大模型回复，并收口所有关联状态（增量缓冲、审批卡片、运行中工具）。
   void abortGeneration() {
+    _flushDeltasNow();
+
+    String? targetThreadId = _activeGenerationThreadId;
+    String? targetMessageId = _activeGenerationMessageId;
+    if (targetThreadId == null || targetMessageId == null) {
+      final active = state.activeThread;
+      if (active.messages.isNotEmpty &&
+          active.messages.last.role == MessageRole.assistant &&
+          active.messages.last.isStreaming) {
+        targetThreadId = active.id;
+        targetMessageId = active.messages.last.id;
+      }
+    }
+
+    final approval = state.pendingApproval;
+    if (targetThreadId == null && approval == null) return;
+
+    _finishGeneration();
+    _ignoreEventsUntilAgentEnd = true;
+
     final pi = ref.read(piRuntimeServiceProvider);
+    if (approval != null) {
+      if (pi.status == PiRuntimeStatus.ready) {
+        pi.respondUiRequest(approval.id, cancelled: true);
+      }
+      state = state.copyWith(clearPendingApproval: true);
+    }
+
     if (pi.status == PiRuntimeStatus.ready) {
       pi.abort();
     }
-    _flushDeltasNow();
-    _updateLastAssistantMessage(
-      (m) => m.copyWith(isStreaming: false),
-      persist: true,
-    );
+
+    if (targetThreadId != null && targetMessageId != null) {
+      _updateTargetAssistantMessage(
+        threadId: targetThreadId,
+        messageId: targetMessageId,
+        updater: (m) => m.copyWith(
+          isStreaming: false,
+          isAborted: true,
+          toolCalls: [
+            for (final tc in m.toolCalls)
+              if (tc.status == ToolExecutionStatus.running)
+                tc.copyWith(
+                  status: ToolExecutionStatus.failed,
+                  output: (tc.output == null || tc.output!.isEmpty)
+                      ? '已中止'
+                      : tc.output,
+                )
+              else
+                tc,
+          ],
+        ),
+        persist: true,
+      );
+    }
   }
 
   void _handlePiEvent(PiRpcEvent event) {
+    // 主动中止后忽略本轮残余事件与 abort 报错，直到收到 agent_end 或开始新一轮生成
+    if (_activeGenerationId == null) {
+      if (event is PiAgentEndEvent) {
+        _ignoreEventsUntilAgentEnd = false;
+      }
+      if (_ignoreEventsUntilAgentEnd) {
+        return;
+      }
+      if (!state.isGenerating) {
+        return;
+      }
+    }
+
     switch (event) {
       case PiTextDeltaEvent(:final delta):
         _pendingTextDelta.write(delta);
@@ -1995,6 +2267,9 @@ class AppStateNotifier extends Notifier<AppState> {
           );
         }
       case PiTurnEndEvent():
+        // 单轮 turn_end 可能是工具调用后的中间轮次，仅刷出当前缓冲，等待 agent_end 再结束流式状态
+        _flushDeltasNow();
+      case PiAgentEndEvent():
         _flushDeltasNow();
         _updateLastAssistantMessage(
           (m) => m.copyWith(
@@ -2003,6 +2278,7 @@ class AppStateNotifier extends Notifier<AppState> {
           ),
           persist: true,
         );
+        _finishGeneration();
       case PiErrorEvent(:final message):
         _flushDeltasNow();
         _updateLastAssistantMessage(
@@ -2012,6 +2288,7 @@ class AppStateNotifier extends Notifier<AppState> {
           ),
           persist: true,
         );
+        _finishGeneration();
       case PiRpcResponseEvent(:final success, :final error):
         if (!success && error != null) {
           _flushDeltasNow();
@@ -2022,6 +2299,7 @@ class AppStateNotifier extends Notifier<AppState> {
             ),
             persist: true,
           );
+          _finishGeneration();
         }
       case PiRawEvent():
         break;
@@ -2064,15 +2342,49 @@ class AppStateNotifier extends Notifier<AppState> {
     ChatMessage Function(ChatMessage) updater, {
     bool persist = false,
   }) {
+    final targetThreadId = _activeGenerationThreadId;
+    final targetMessageId = _activeGenerationMessageId;
+    if (targetThreadId != null && targetMessageId != null) {
+      _updateTargetAssistantMessage(
+        threadId: targetThreadId,
+        messageId: targetMessageId,
+        updater: updater,
+        persist: persist,
+      );
+      return;
+    }
+
     final active = state.activeThread;
     if (active.messages.isEmpty) return;
     final last = active.messages.last;
     if (last.role != MessageRole.assistant) return;
+    _updateTargetAssistantMessage(
+      threadId: active.id,
+      messageId: last.id,
+      updater: updater,
+      persist: persist,
+    );
+  }
 
-    final nextMsg = updater(last);
-    final updatedList = [...active.messages];
-    updatedList[updatedList.length - 1] = nextMsg;
-    final updatedThread = active.copyWith(
+  /// 按会话 ID 与消息 ID 精确定位并更新目标助手消息，避免多会话切换时流式内容串写。
+  void _updateTargetAssistantMessage({
+    required String threadId,
+    required String messageId,
+    required ChatMessage Function(ChatMessage) updater,
+    bool persist = false,
+  }) {
+    final threadIndex = state.threads.indexWhere((t) => t.id == threadId);
+    if (threadIndex < 0) return;
+    final targetThread = state.threads[threadIndex];
+    final msgIndex = targetThread.messages.indexWhere((m) => m.id == messageId);
+    if (msgIndex < 0) return;
+    final targetMsg = targetThread.messages[msgIndex];
+    if (targetMsg.role != MessageRole.assistant) return;
+
+    final nextMsg = updater(targetMsg);
+    final updatedList = [...targetThread.messages];
+    updatedList[msgIndex] = nextMsg;
+    final updatedThread = targetThread.copyWith(
       messages: updatedList,
       updatedAt: DateTime.now(),
     );
@@ -2109,6 +2421,12 @@ class AppStateNotifier extends Notifier<AppState> {
   }
 
   static String _formatToolSummary(String toolName, Map<String, dynamic> args) {
+    if (toolName == 'web_search' && args['query'] != null) {
+      return '联网搜索 · ${args['query']}';
+    }
+    if (toolName == 'web_fetch' && args['url'] != null) {
+      return '抓取网页 · ${args['url']}';
+    }
     if (toolName == 'bash' && args['command'] != null) {
       return 'bash · ${args['command']}';
     }

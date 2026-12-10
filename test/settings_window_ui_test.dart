@@ -118,11 +118,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('API Base URL'), findsNothing);
 
-    // 切换到「通用」页，验证整块表面卡片渲染
+    // 切换到「通用」页，验证整块表面卡片渲染（对话标题 + 联网搜索）
     await tester.tap(find.text('通用').first);
     await tester.pumpAndSettle();
     expect(find.text('对话标题'), findsOneWidget);
-    expect(find.byType(M3eSettingsGroup), findsOneWidget);
+    expect(find.text('联网搜索'), findsOneWidget);
+    expect(find.byType(M3eSettingsGroup), findsNWidgets(2));
 
     // 切换到「外观」页并切换深色模式，验证共享状态立即生效
     await tester.tap(find.text('外观').first);

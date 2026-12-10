@@ -1,9 +1,9 @@
 import 'dart:async';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:macos_window_utils/window_manipulator.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'core/theme/dontchat_theme.dart';
@@ -120,11 +120,19 @@ class DontChatApp extends ConsumerStatefulWidget {
 class _DontChatAppState extends ConsumerState<DontChatApp>
     with WidgetsBindingObserver {
   bool? _lastSyncedDark;
+  late final AppLifecycleListener _lifecycleListener;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _lifecycleListener = AppLifecycleListener(
+      onExitRequested: () async {
+        // 应用正常退出前先停止内置 pi 子进程，避免后台遗留
+        await ref.read(piRuntimeServiceProvider).stop();
+        return AppExitResponse.exit;
+      },
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final themeMode = ref.read(appStateProvider.select((s) => s.themeMode));
@@ -134,6 +142,7 @@ class _DontChatAppState extends ConsumerState<DontChatApp>
 
   @override
   void dispose() {
+    _lifecycleListener.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -161,11 +170,7 @@ class _DontChatAppState extends ConsumerState<DontChatApp>
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.macOS) return;
     if (_lastSyncedDark == isDark) return;
     _lastSyncedDark = isDark;
-    try {
-      await WindowManipulator.overrideMacOSBrightness(dark: isDark);
-    } catch (_) {
-      // Ignore MissingPluginException in widget tests or non-macOS hosts.
-    }
+    // 通过原生通道统一同步主窗口与独立设置窗口的 NSAppearance 及不透明画布底色
     await ref
         .read(settingsWindowServiceProvider)
         .setAppearance(dark: isDark);
@@ -181,7 +186,7 @@ class _DontChatAppState extends ConsumerState<DontChatApp>
     final themeMode = ref.watch(appStateProvider.select((s) => s.themeMode));
 
     return MaterialApp(
-      title: 'DontChat',
+      title: 'Praxis',
       debugShowCheckedModeBanner: false,
       locale: const Locale('zh', 'CN'),
       supportedLocales: const [

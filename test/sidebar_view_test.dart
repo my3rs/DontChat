@@ -1,5 +1,6 @@
 import 'package:dontchat/core/theme/dontchat_colors.dart';
 import 'package:dontchat/core/theme/dontchat_theme.dart';
+import 'package:dontchat/core/widgets/bento_pill_segment_bar.dart';
 import 'package:dontchat/core/widgets/m3e_widgets.dart';
 import 'package:dontchat/features/sidebar/sidebar_view.dart';
 import 'package:dontchat/models/chat_models.dart';
@@ -234,4 +235,160 @@ void main() {
     expect(midColor.a, greaterThan(0));
     expect(midColor.a, lessThan(1));
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('移除顶部三段选择按钮，置顶会话在「置顶」分组显示并在取消置顶后回归时间分组', (
+    WidgetTester tester,
+  ) async {
+    final now = DateTime.now();
+    final todayThread = ConversationThread(
+      id: 't_today',
+      title: '今天的普通会话',
+      updatedAt: now,
+      messages: const [],
+    );
+    final earlierFavThread = ConversationThread(
+      id: 't_fav_earlier',
+      title: '更早的置顶会话',
+      updatedAt: now.subtract(const Duration(days: 5)),
+      favorited: true,
+      messages: const [],
+    );
+
+    final container = ProviderContainer(
+      overrides: [
+        appStateProvider.overrideWith(
+          () => _SeededSidebarNotifier(
+            (base) => base.copyWith(
+              threads: [todayThread, earlierFavThread],
+              activeThreadId: todayThread.id,
+            ),
+          ),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          theme: DontChatTheme.light(),
+          home: const Scaffold(
+            body: SizedBox(width: 280, height: 600, child: SidebarView()),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 不再渲染三段选择按钮
+    expect(find.byType(BentoPillSegmentBar), findsNothing);
+    expect(find.text('全部'), findsNothing);
+    expect(find.text('助手'), findsNothing);
+
+    // 「置顶」分组标题存在，且更早的置顶会话排在今天普通会话上方
+    expect(find.text('置顶'), findsOneWidget);
+    expect(find.text('今天'), findsOneWidget);
+    expect(find.text('更早'), findsNothing);
+
+    final favHeaderY = tester.getTopLeft(find.text('置顶')).dy;
+    final favItemY = tester.getTopLeft(find.text('更早的置顶会话')).dy;
+    final todayHeaderY = tester.getTopLeft(find.text('今天')).dy;
+    final todayItemY = tester.getTopLeft(find.text('今天的普通会话')).dy;
+    expect(favHeaderY, lessThan(favItemY));
+    expect(favItemY, lessThan(todayHeaderY));
+    expect(todayHeaderY, lessThan(todayItemY));
+
+    // 取消置顶后，「置顶」分组消失，该会话回归「更早」分组且位于今天会话下方
+    container.read(appStateProvider.notifier).toggleFavoriteThread('t_fav_earlier');
+    await tester.pumpAndSettle();
+
+    expect(find.text('置顶'), findsNothing);
+    expect(find.text('今天'), findsOneWidget);
+    expect(find.text('更早'), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.text('今天的普通会话')).dy,
+      lessThan(tester.getTopLeft(find.text('更早的置顶会话')).dy),
+    );
+  });
+
+  testWidgets('默认隐藏左侧搜索栏，点击加号右侧搜索按钮后显示并支持再次点击收起清空', (
+    WidgetTester tester,
+  ) async {
+    final now = DateTime.now();
+    final t1 = ConversationThread(
+      id: 't_1',
+      title: '架构评审',
+      updatedAt: now,
+      messages: const [],
+    );
+    final t2 = ConversationThread(
+      id: 't_2',
+      title: '性能排查',
+      updatedAt: now,
+      messages: const [],
+    );
+
+    final container = ProviderContainer(
+      overrides: [
+        appStateProvider.overrideWith(
+          () => _SeededSidebarNotifier(
+            (base) => base.copyWith(
+              threads: [t1, t2],
+              activeThreadId: t1.id,
+            ),
+          ),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          theme: DontChatTheme.light(),
+          home: const Scaffold(
+            body: SizedBox(width: 280, height: 600, child: SidebarView()),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 默认隐藏搜索输入框
+    expect(find.byType(TextField), findsNothing);
+
+    // 搜索按钮位于加号按钮右侧、收起侧边栏按钮左侧
+    final plusFinder = find.byIcon(LucideIcons.plus);
+    final searchBtnFinder = find.byIcon(LucideIcons.search);
+    final collapseFinder = find.byIcon(LucideIcons.panelLeft);
+    expect(plusFinder, findsOneWidget);
+    expect(searchBtnFinder, findsOneWidget);
+    expect(collapseFinder, findsOneWidget);
+
+    final plusX = tester.getCenter(plusFinder).dx;
+    final searchX = tester.getCenter(searchBtnFinder).dx;
+    final collapseX = tester.getCenter(collapseFinder).dx;
+    expect(plusX, lessThan(searchX));
+    expect(searchX, lessThan(collapseX));
+
+    // 点击搜索按钮，展开搜索框并可过滤会话
+    await tester.tap(searchBtnFinder);
+    await tester.pumpAndSettle();
+    expect(find.byType(TextField), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), '架构');
+    await tester.pumpAndSettle();
+    expect(find.text('架构评审'), findsOneWidget);
+    expect(find.text('性能排查'), findsNothing);
+
+    // 再次点击顶部搜索按钮，收起搜索栏并清空搜索条件
+    await tester.tap(find.byTooltip('隐藏搜索'));
+    await tester.pumpAndSettle();
+    expect(find.byType(TextField), findsNothing);
+    expect(container.read(appStateProvider).searchQuery, isEmpty);
+    expect(find.text('架构评审'), findsOneWidget);
+    expect(find.text('性能排查'), findsOneWidget);
+  });
 }
