@@ -4,13 +4,13 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 /// 未手动指定目录时，本地工具默认使用的工作区文件夹名。
-const String kDefaultWorkspaceFolderName = 'DontChat默认项目';
+const String kDefaultWorkspaceFolderName = 'Praxis默认项目';
 
 /// 默认工作区的用户友好展示路径。
 const String kDefaultWorkspaceDisplayPath =
     '~/Documents/$kDefaultWorkspaceFolderName';
 
-/// 解析默认工作区绝对路径（标准用户文稿目录下的 `DontChat默认项目`）。
+/// 解析默认工作区绝对路径（标准用户文稿目录下的 `Praxis默认项目`）。
 Future<String> resolveDefaultWorkspacePath({
   Map<String, String>? environment,
 }) async {

@@ -9,11 +9,11 @@ import 'package:material_ui/material_ui.dart';
 
 void main() {
   group('默认工作区路径解析', () {
-    test('解析出 ~/Documents/DontChat默认项目 并支持主目录路径折叠', () async {
+    test('解析出 ~/Documents/Praxis默认项目 并支持主目录路径折叠', () async {
       final path = await resolveDefaultWorkspacePath(
         environment: {'HOME': '/Users/tester'},
       );
-      expect(path, '/Users/tester/Documents/DontChat默认项目');
+      expect(path, '/Users/tester/Documents/Praxis默认项目');
 
       expect(
         formatWorkspaceDisplayPath(null, environment: {'HOME': '/Users/tester'}),

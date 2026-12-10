@@ -8,7 +8,7 @@ class SecureKeyStore {
       : _storage = storage ?? const FlutterSecureStorage();
 
   final FlutterSecureStorage _storage;
-  static const _prefix = 'dontchat_apikey_';
+  static const _prefix = 'praxis_apikey_';
 
   Future<String?> readApiKey(String providerId) async {
     final key = '$_prefix$providerId';

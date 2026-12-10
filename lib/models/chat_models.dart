@@ -2,8 +2,6 @@ enum MessageRole { user, assistant }
 
 enum ToolExecutionStatus { running, completed, failed }
 
-enum ThreadFilter { all, favorited, agent }
-
 enum ThinkingLevel {
   off,
   low,
@@ -405,5 +403,158 @@ class ChatAttachment {
       return '${(sizeBytes / 1024).toStringAsFixed(1)}KB';
     }
     return '${(sizeBytes / (1024 * 1024)).toStringAsFixed(1)}MB';
+  }
+}
+
+/// 支持的联网搜索引擎类型。
+enum WebSearchProvider {
+  auto,
+  tavily,
+  brave,
+  serper,
+  searxng;
+
+  String get label => switch (this) {
+        WebSearchProvider.auto => '自动（免 Key 开箱即用）',
+        WebSearchProvider.tavily => 'Tavily',
+        WebSearchProvider.brave => 'Brave Search',
+        WebSearchProvider.serper => 'Serper (Google)',
+        WebSearchProvider.searxng => 'SearXNG（自建）',
+      };
+
+  String get shortLabel => switch (this) {
+        WebSearchProvider.auto => '自动',
+        WebSearchProvider.tavily => 'Tavily',
+        WebSearchProvider.brave => 'Brave',
+        WebSearchProvider.serper => 'Serper',
+        WebSearchProvider.searxng => 'SearXNG',
+      };
+
+  String get description => switch (this) {
+        WebSearchProvider.auto =>
+          '优先使用已配置的搜索引擎 Key；未配置时自动使用内置免 Key 检索（DuckDuckGo）',
+        WebSearchProvider.tavily => '专为 AI 优化的搜索引擎，返回干净摘要，需配置 Tavily API Key',
+        WebSearchProvider.brave => '隐私友好的独立搜索索引，需配置 Brave Search API Key',
+        WebSearchProvider.serper => '高速 Google 搜索结果接口，需配置 Serper API Key',
+        WebSearchProvider.searxng => '连接你自建的 SearXNG 实例（需开启 JSON 输出格式）',
+      };
+
+  bool get requiresApiKey =>
+      this == WebSearchProvider.tavily ||
+      this == WebSearchProvider.brave ||
+      this == WebSearchProvider.serper;
+
+  bool get requiresBaseUrl => this == WebSearchProvider.searxng;
+
+  String get keyStoreId => 'web_search_$name';
+
+  String get apiKeyHint => switch (this) {
+        WebSearchProvider.tavily => 'tvly-...',
+        WebSearchProvider.brave => 'BSA...',
+        WebSearchProvider.serper => '输入 Serper API Key',
+        WebSearchProvider.auto || WebSearchProvider.searxng => '',
+      };
+
+  static WebSearchProvider fromName(
+    String? value, {
+    WebSearchProvider fallback = WebSearchProvider.auto,
+  }) {
+    if (value == null || value.isEmpty) return fallback;
+    return WebSearchProvider.values.firstWhere(
+      (e) => e.name == value,
+      orElse: () => fallback,
+    );
+  }
+}
+
+/// 联网搜索配置（包含当前所选引擎、各引擎独立 API Key 及自建 SearXNG 地址）。
+class WebSearchConfig {
+  const WebSearchConfig({
+    this.provider = WebSearchProvider.auto,
+    this.apiKeys = const {},
+    this.searxngBaseUrl = '',
+  });
+
+  final WebSearchProvider provider;
+  final Map<WebSearchProvider, String> apiKeys;
+  final String searxngBaseUrl;
+
+  /// 获取指定引擎已配置的 API Key（自动去首尾空白）。
+  String apiKeyFor(WebSearchProvider target) => (apiKeys[target] ?? '').trim();
+
+  /// 判断指定引擎是否已完成可用配置。
+  bool isConfigured(WebSearchProvider target) {
+    if (target == WebSearchProvider.auto) return true;
+    if (target == WebSearchProvider.searxng) {
+      return searxngBaseUrl.trim().isNotEmpty;
+    }
+    return apiKeyFor(target).isNotEmpty;
+  }
+
+  /// 计算当前实际生效的搜索引擎名称（供 Pi 扩展与状态提示使用）。
+  /// 未配置任何 Key 时自动回落为 `duckduckgo`（免 Key 策略）。
+  String get effectiveEngineId {
+    if (provider == WebSearchProvider.auto) {
+      for (final candidate in const [
+        WebSearchProvider.tavily,
+        WebSearchProvider.brave,
+        WebSearchProvider.serper,
+        WebSearchProvider.searxng,
+      ]) {
+        if (isConfigured(candidate)) return candidate.name;
+      }
+      return 'duckduckgo';
+    }
+    if (isConfigured(provider)) {
+      return provider.name;
+    }
+    return 'duckduckgo';
+  }
+
+  /// 当前实际生效引擎的可读展示名。
+  String get effectiveEngineLabel => switch (effectiveEngineId) {
+        'tavily' => 'Tavily',
+        'brave' => 'Brave Search',
+        'serper' => 'Serper (Google)',
+        'searxng' => 'SearXNG',
+        _ => '内置免 Key 检索（DuckDuckGo）',
+      };
+
+  /// 生成注入给 Pi 子进程的联网搜索环境变量（密钥仅通过进程环境传递，不落盘）。
+  Map<String, String> toPiEnvironment() {
+    final engine = effectiveEngineId;
+    final env = <String, String>{
+      'DONTCHAT_WEB_SEARCH_PROVIDER': engine,
+    };
+    if (engine == WebSearchProvider.tavily.name) {
+      env['DONTCHAT_WEB_SEARCH_API_KEY'] = apiKeyFor(WebSearchProvider.tavily);
+    } else if (engine == WebSearchProvider.brave.name) {
+      env['DONTCHAT_WEB_SEARCH_API_KEY'] = apiKeyFor(WebSearchProvider.brave);
+    } else if (engine == WebSearchProvider.serper.name) {
+      env['DONTCHAT_WEB_SEARCH_API_KEY'] = apiKeyFor(WebSearchProvider.serper);
+    } else if (engine == WebSearchProvider.searxng.name) {
+      env['DONTCHAT_WEB_SEARCH_BASE_URL'] = searxngBaseUrl.trim();
+    }
+    return env;
+  }
+
+  int get configSignature => Object.hash(
+        provider,
+        apiKeyFor(WebSearchProvider.tavily),
+        apiKeyFor(WebSearchProvider.brave),
+        apiKeyFor(WebSearchProvider.serper),
+        searxngBaseUrl.trim(),
+      );
+
+  WebSearchConfig copyWith({
+    WebSearchProvider? provider,
+    Map<WebSearchProvider, String>? apiKeys,
+    String? searxngBaseUrl,
+  }) {
+    return WebSearchConfig(
+      provider: provider ?? this.provider,
+      apiKeys: apiKeys ?? this.apiKeys,
+      searxngBaseUrl: searxngBaseUrl ?? this.searxngBaseUrl,
+    );
   }
 }

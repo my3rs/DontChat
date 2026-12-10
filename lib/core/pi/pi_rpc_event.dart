@@ -60,7 +60,11 @@ sealed class PiRpcEvent {
       );
     }
 
-    if (type == 'agent_end' || type == 'turn_end') {
+    if (type == 'agent_end') {
+      return const PiAgentEndEvent();
+    }
+
+    if (type == 'turn_end') {
       return const PiTurnEndEvent();
     }
 
@@ -137,6 +141,12 @@ class PiToolEndEvent extends PiRpcEvent {
   final String resultText;
 }
 
+/// 整轮 Agent 响应（含全部工具调用轮次）最终结束。
+class PiAgentEndEvent extends PiRpcEvent {
+  const PiAgentEndEvent();
+}
+
+/// 单次 LLM 轮次结束（若本轮触发了工具调用，后续还会有新轮次，直至收到 [PiAgentEndEvent]）。
 class PiTurnEndEvent extends PiRpcEvent {
   const PiTurnEndEvent();
 }

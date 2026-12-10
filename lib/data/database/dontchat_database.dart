@@ -27,7 +27,7 @@ class DontChatDatabase {
       final supportDir = await getApplicationSupportDirectory();
       final dataDir = Directory(p.join(supportDir.path, 'data'));
       await dataDir.create(recursive: true);
-      dbPath = p.join(dataDir.path, 'dontchat.db');
+      dbPath = p.join(dataDir.path, 'praxis.db');
     }
 
     final db = await databaseFactoryFfi.openDatabase(

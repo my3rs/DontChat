@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../models/chat_models.dart';
 import '../workspace/default_workspace.dart';
 import 'pi_rpc_event.dart';
+import 'web_search_extension_source.dart';
 
 enum PiRuntimeStatus { stopped, starting, ready, error }
 
@@ -76,11 +77,63 @@ class PiRuntimeService {
     return null;
   }
 
+  /// 构造 `pi --mode rpc` 启动参数（抽离为纯函数便于单元测试覆盖 4 种模式组合）。
+  static List<String> buildStartArgs({
+    required String agentDirPath,
+    required String sessionDirPath,
+    required bool enableTools,
+    required bool enableWebSearch,
+    String? webSearchExtensionPath,
+    String? modelSpec,
+    String? thinkingLevel,
+    String? appendSystemPrompt,
+  }) {
+    final useWebSearch = enableWebSearch &&
+        webSearchExtensionPath != null &&
+        webSearchExtensionPath.isNotEmpty;
+
+    return <String>[
+      '--mode',
+      'rpc',
+      '--agent-dir',
+      agentDirPath,
+      '--session-dir',
+      sessionDirPath,
+      if (!enableTools && !useWebSearch) ...[
+        '--no-tools',
+        '--system-prompt',
+        'You are Praxis, a helpful, concise AI assistant. Answer the user directly without assuming access to any local workspace or project files.',
+      ],
+      if (!enableTools && useWebSearch) ...[
+        '--no-builtin-tools',
+        '-e',
+        webSearchExtensionPath,
+        '--system-prompt',
+        'You are Praxis, a helpful, concise AI assistant. You do not have access to any local workspace or project files, but you can use the web_search and web_fetch tools when up-to-date online information is needed. Cite source URLs when answering with web search results.',
+      ],
+      if (enableTools && useWebSearch) ...[
+        '-e',
+        webSearchExtensionPath,
+      ],
+      if (appendSystemPrompt != null &&
+          appendSystemPrompt.trim().isNotEmpty) ...[
+        '--append-system-prompt',
+        appendSystemPrompt.trim(),
+      ],
+      if (modelSpec != null && modelSpec.isNotEmpty) ...['--model', modelSpec],
+      if (thinkingLevel != null && thinkingLevel.isNotEmpty) ...[
+        '--thinking',
+        thinkingLevel,
+      ],
+    ];
+  }
+
   Future<bool> start({
     String? workingDirectory,
     String? modelSpec,
     String? thinkingLevel,
     bool enableTools = true,
+    bool enableWebSearch = false,
     List<ProviderConfig> providers = const [],
     Map<String, String>? extraEnvironment,
     String? appendSystemPrompt,
@@ -153,29 +206,28 @@ class PiRuntimeService {
         const JsonEncoder.withIndent('  ').convert({'providers': providersJson}),
       );
 
-      final args = <String>[
-        '--mode',
-        'rpc',
-        '--agent-dir',
-        agentDir.path,
-        '--session-dir',
-        sessionDir.path,
-        if (!enableTools) ...[
-          '--no-tools',
-          '--system-prompt',
-          'You are DontChat, a helpful, concise AI assistant. Answer the user directly without assuming access to any local workspace or project files.',
-        ],
-        if (appendSystemPrompt != null &&
-            appendSystemPrompt.trim().isNotEmpty) ...[
-          '--append-system-prompt',
-          appendSystemPrompt.trim(),
-        ],
-        if (modelSpec != null && modelSpec.isNotEmpty) ...['--model', modelSpec],
-        if (thinkingLevel != null && thinkingLevel.isNotEmpty) ...[
-          '--thinking',
-          thinkingLevel,
-        ],
-      ];
+      // 按需释放内置零依赖联网搜索扩展脚本（升级 App 时自动覆盖更新）
+      String? webSearchExtensionPath;
+      if (enableWebSearch) {
+        final extensionsDir = Directory(p.join(agentDir.path, 'extensions'));
+        await extensionsDir.create(recursive: true);
+        final extFile = File(
+          p.join(extensionsDir.path, 'dontchat_web_search.js'),
+        );
+        await extFile.writeAsString(kDontChatWebSearchExtensionSource);
+        webSearchExtensionPath = extFile.path;
+      }
+
+      final args = buildStartArgs(
+        agentDirPath: agentDir.path,
+        sessionDirPath: sessionDir.path,
+        enableTools: enableTools,
+        enableWebSearch: enableWebSearch,
+        webSearchExtensionPath: webSearchExtensionPath,
+        modelSpec: modelSpec,
+        thinkingLevel: thinkingLevel,
+        appendSystemPrompt: appendSystemPrompt,
+      );
 
       final env = <String, String>{
         ...Platform.environment,
@@ -186,7 +238,7 @@ class PiRuntimeService {
       };
 
       // 切回仅对话时使用应用内隔离空目录；开启本地工具但未指定自定义工作区时，
-      // 自动使用默认工作区（~/Documents/DontChat默认项目）。
+      // 自动使用默认工作区（~/Documents/Praxis默认项目）。
       final String cwd;
       if (!enableTools) {
         cwd = emptyWorkspaceDir.path;
@@ -330,6 +382,10 @@ class PiRuntimeService {
     _process = null;
     _setStatus(PiRuntimeStatus.stopped);
     if (proc != null) {
+      // 先关闭 stdin 通知 RPC 进程 EOF，再发 SIGTERM 请求优雅退出
+      try {
+        await proc.stdin.close().timeout(const Duration(milliseconds: 300));
+      } catch (_) {}
       proc.kill(ProcessSignal.sigterm);
       try {
         await proc.exitCode.timeout(const Duration(seconds: 2));
