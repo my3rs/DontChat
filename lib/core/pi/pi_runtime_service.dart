@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../../models/chat_models.dart';
+import '../workspace/default_workspace.dart';
 import 'pi_rpc_event.dart';
 
 enum PiRuntimeStatus { stopped, starting, ready, error }
@@ -184,13 +185,24 @@ class PiRuntimeService {
         ...?extraEnvironment,
       };
 
-      // Never fall back to Directory.current (which may be the app's own source dir).
-      // Use an isolated empty directory whenever no workspace has been explicitly bound.
-      final cwd = (workingDirectory != null &&
-              workingDirectory.isNotEmpty &&
-              Directory(workingDirectory).existsSync())
-          ? workingDirectory
-          : emptyWorkspaceDir.path;
+      // 切回仅对话时使用应用内隔离空目录；开启本地工具但未指定自定义工作区时，
+      // 自动使用默认工作区（~/Documents/DontChat默认项目）。
+      final String cwd;
+      if (!enableTools) {
+        cwd = emptyWorkspaceDir.path;
+      } else if (workingDirectory != null &&
+          workingDirectory.isNotEmpty &&
+          Directory(workingDirectory).existsSync()) {
+        cwd = workingDirectory;
+      } else {
+        String fallbackDir = emptyWorkspaceDir.path;
+        try {
+          fallbackDir = (await ensureDefaultWorkspaceDirectory()).path;
+        } catch (e) {
+          debugPrint('创建默认工作区目录失败，回退到隔离空目录: $e');
+        }
+        cwd = fallbackDir;
+      }
 
       final recentStderr = <String>[];
 

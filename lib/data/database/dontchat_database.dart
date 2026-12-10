@@ -33,7 +33,7 @@ class DontChatDatabase {
     final db = await databaseFactoryFfi.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 4,
+        version: 5,
         onConfigure: (db) async {
           await db.execute('PRAGMA foreign_keys = ON');
           if (!inMemory) {
@@ -67,6 +67,11 @@ class DontChatDatabase {
               'ALTER TABLE threads ADD COLUMN branch_message_count INTEGER',
             );
           }
+          if (oldVersion < 5) {
+            await db.execute(
+              'ALTER TABLE messages ADD COLUMN is_aborted INTEGER NOT NULL DEFAULT 0',
+            );
+          }
         },
         onCreate: (db, version) async {
           await db.execute('''
@@ -96,6 +101,7 @@ class DontChatDatabase {
               artifact_json TEXT,
               model_name TEXT,
               error_message TEXT,
+              is_aborted INTEGER NOT NULL DEFAULT 0,
               created_at INTEGER NOT NULL,
               FOREIGN KEY (thread_id) REFERENCES threads(id) ON DELETE CASCADE
             )
@@ -279,6 +285,7 @@ class DontChatDatabase {
               }),
         'model_name': msg.modelName,
         'error_message': msg.errorMessage,
+        'is_aborted': msg.isAborted ? 1 : 0,
         'created_at': msg.createdAt.millisecondsSinceEpoch,
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
@@ -405,6 +412,7 @@ class DontChatDatabase {
       artifact: artifact,
       modelName: row['model_name'] as String?,
       errorMessage: row['error_message'] as String?,
+      isAborted: (row['is_aborted'] as int? ?? 0) == 1,
       createdAt: DateTime.fromMillisecondsSinceEpoch(row['created_at'] as int),
     );
   }

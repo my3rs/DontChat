@@ -149,6 +149,8 @@ class ProviderConfig {
   final List<ModelInfo> models;
 
   ProviderConfig copyWith({
+    String? name,
+    String? badgeText,
     String? baseUrl,
     String? apiKey,
     bool? enabled,
@@ -157,9 +159,9 @@ class ProviderConfig {
   }) {
     return ProviderConfig(
       id: id,
-      name: name,
+      name: name ?? this.name,
       description: description,
-      badgeText: badgeText,
+      badgeText: badgeText ?? this.badgeText,
       baseUrl: baseUrl ?? this.baseUrl,
       apiKeyEnvVar: apiKeyEnvVar,
       apiKey: apiKey ?? this.apiKey,
@@ -226,6 +228,7 @@ class ChatMessage {
     required this.createdAt,
     this.thinking = '',
     this.isStreaming = false,
+    this.isAborted = false,
     this.toolCalls = const [],
     this.artifact,
     this.modelName,
@@ -238,6 +241,7 @@ class ChatMessage {
   final DateTime createdAt;
   final String thinking;
   final bool isStreaming;
+  final bool isAborted;
   final List<ToolCallItem> toolCalls;
   final ArtifactItem? artifact;
   final String? modelName;
@@ -248,6 +252,7 @@ class ChatMessage {
     String? content,
     String? thinking,
     bool? isStreaming,
+    bool? isAborted,
     List<ToolCallItem>? toolCalls,
     ArtifactItem? artifact,
     String? modelName,
@@ -261,6 +266,7 @@ class ChatMessage {
       createdAt: createdAt,
       thinking: thinking ?? this.thinking,
       isStreaming: isStreaming ?? this.isStreaming,
+      isAborted: isAborted ?? this.isAborted,
       toolCalls: toolCalls ?? this.toolCalls,
       artifact: artifact ?? this.artifact,
       modelName: modelName ?? this.modelName,
@@ -303,8 +309,11 @@ class ConversationThread {
 
   String get preview {
     if (messages.isEmpty) return '空对话 · 输入消息开始';
-    final text = messages.last.content.replaceAll('\n', ' ').trim();
-    return text.isEmpty ? '正在思考...' : text;
+    final last = messages.last;
+    final text = last.content.replaceAll('\n', ' ').trim();
+    if (text.isNotEmpty) return text;
+    if (last.isAborted) return '已停止生成';
+    return '正在思考...';
   }
 
   ConversationThread copyWith({
@@ -314,6 +323,7 @@ class ConversationThread {
     bool? favorited,
     bool? agentEnabled,
     String? workingDirectory,
+    bool clearWorkingDirectory = false,
     String? modelSpec,
     String? parentThreadId,
     String? parentThreadTitle,
@@ -327,7 +337,9 @@ class ConversationThread {
       messages: messages ?? this.messages,
       favorited: favorited ?? this.favorited,
       agentEnabled: agentEnabled ?? this.agentEnabled,
-      workingDirectory: workingDirectory ?? this.workingDirectory,
+      workingDirectory: clearWorkingDirectory
+          ? null
+          : (workingDirectory ?? this.workingDirectory),
       modelSpec: modelSpec ?? this.modelSpec,
       parentThreadId: parentThreadId ?? this.parentThreadId,
       parentThreadTitle: parentThreadTitle ?? this.parentThreadTitle,
