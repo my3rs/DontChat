@@ -350,7 +350,7 @@ class AppStateNotifier extends Notifier<AppState> {
       threads: [emptyThread],
       activeThreadId: emptyThread.id,
       providers: initialProviders,
-      selectedProviderId: initialProviders.first.id,
+      selectedProviderId: initialProviders.firstOrNull?.id ?? '',
       activeModel: null,
       mcpServers: _seedMcpServers(),
       artifactPanelOpen: false,
@@ -452,58 +452,9 @@ class AppStateNotifier extends Notifier<AppState> {
       );
     }
 
-    // Restore deleted built-in provider IDs so deleted defaults stay deleted
-    _deletedBuiltinProviderIds.clear();
-    final deletedBuiltinStr = await db.getKv('deleted_builtin_providers');
-    if (deletedBuiltinStr != null && deletedBuiltinStr.isNotEmpty) {
-      final decoded = jsonDecode(deletedBuiltinStr);
-      if (decoded is List) {
-        _deletedBuiltinProviderIds.addAll(decoded.whereType<String>());
-      }
-    }
-
-    // Restore provider overrides + Keychain API keys from fresh built-in seed list
-    final providersMetaStr = await db.getKv('providers_meta');
-    final metaMap = providersMetaStr != null
-        ? (jsonDecode(providersMetaStr) as Map<String, dynamic>?) ?? const {}
-        : const <String, dynamic>{};
-
+    // 恢复用户添加的供应商列表（首次启动无任何预置供应商）
     final restoredProviders = <ProviderConfig>[];
-    for (final p in _seedProviders()) {
-      if (_deletedBuiltinProviderIds.contains(p.id)) continue;
-      final apiKey = await keyStore.readApiKey(p.id) ?? p.apiKey;
-      final meta = metaMap[p.id] as Map<String, dynamic>?;
-      final savedModelsRaw = meta?['models'] as List?;
-      final restoredModels = savedModelsRaw == null
-          ? p.models
-          : [
-              for (final m in savedModelsRaw.whereType<Map<String, dynamic>>())
-                ModelInfo(
-                  id: m['id'] as String? ?? '',
-                  name: m['name'] as String? ?? (m['id'] as String? ?? ''),
-                  providerId: p.id,
-                  providerName: p.name,
-                  uid: _nextModelUid(),
-                  isLocal: p.isLocal,
-                  enabled: m['enabled'] as bool? ?? true,
-                  supportsThinking: m['supportsThinking'] as bool? ?? false,
-                  supportsVision: m['supportsVision'] as bool? ?? true,
-                  contextWindow:
-                      (m['contextWindow'] as num?)?.toInt() ?? 128000,
-                  maxTokens: (m['maxTokens'] as num?)?.toInt() ?? 16384,
-                ),
-            ];
-      restoredProviders.add(
-        p.copyWith(
-          apiKey: apiKey,
-          baseUrl: meta?['baseUrl'] as String? ?? p.baseUrl,
-          enabled: meta?['enabled'] as bool? ?? p.enabled,
-          models: restoredModels,
-        ),
-      );
-    }
-
-    // Restore user-added custom providers
+    final restoredIds = <String>{};
     final customStr = await db.getKv('custom_providers');
     if (customStr != null && customStr.isNotEmpty) {
       final decoded = jsonDecode(customStr);
@@ -511,7 +462,13 @@ class AppStateNotifier extends Notifier<AppState> {
         for (final item in decoded.whereType<Map<String, dynamic>>()) {
           final id = item['id'] as String? ?? '';
           final name = item['name'] as String? ?? '';
-          if (id.isEmpty || name.isEmpty) continue;
+          if (id.isEmpty || name.isEmpty || !restoredIds.add(id)) continue;
+          final apiFormat = ProviderApiFormat.fromName(
+            item['apiFormat'] as String?,
+            legacyProviderId: id,
+          );
+          final baseUrl = item['baseUrl'] as String? ?? '';
+          final isLocal = TitleGenerationService.isLocalBaseUrl(baseUrl);
           final apiKey = await keyStore.readApiKey(id) ?? '';
           final rawModels = item['models'] as List? ?? const [];
           final models = <ModelInfo>[
@@ -522,6 +479,7 @@ class AppStateNotifier extends Notifier<AppState> {
                 providerId: id,
                 providerName: name,
                 uid: _nextModelUid(),
+                isLocal: isLocal,
                 enabled: m['enabled'] as bool? ?? true,
                 supportsThinking: m['supportsThinking'] as bool? ?? false,
                 supportsVision: m['supportsVision'] as bool? ?? true,
@@ -534,19 +492,68 @@ class AppStateNotifier extends Notifier<AppState> {
             ProviderConfig(
               id: id,
               name: name,
-              description: item['description'] as String? ?? '自定义兼容接口',
+              description: item['description'] as String? ??
+                  apiFormat.defaultDescription,
               badgeText: item['badgeText'] as String? ??
                   name.substring(0, 1).toUpperCase(),
-              baseUrl: item['baseUrl'] as String? ?? '',
-              apiKeyEnvVar: item['apiKeyEnvVar'] as String? ?? 'OPENAI_API_KEY',
+              baseUrl: baseUrl,
+              apiKeyEnvVar: item['apiKeyEnvVar'] as String? ??
+                  apiFormat.defaultApiKeyEnvVar,
+              apiFormat: apiFormat,
               apiKey: apiKey,
               enabled: item['enabled'] as bool? ?? true,
+              isLocal: isLocal,
               isCustom: true,
               models: models,
             ),
           );
         }
       }
+    }
+
+    // 兼容迁移：仅当旧版内置供应商曾配置过有效 API Key 或模型时才予以保留，未配置的空预置项不再出现
+    final deletedBuiltinStr = await db.getKv('deleted_builtin_providers');
+    final deletedIds = <String>{
+      if (deletedBuiltinStr != null && deletedBuiltinStr.isNotEmpty)
+        ...(jsonDecode(deletedBuiltinStr) as List? ?? const [])
+            .whereType<String>(),
+    };
+    final providersMetaStr = await db.getKv('providers_meta');
+    final metaMap = providersMetaStr != null && providersMetaStr.isNotEmpty
+        ? (jsonDecode(providersMetaStr) as Map<String, dynamic>?) ?? const {}
+        : const <String, dynamic>{};
+    for (final legacy in _legacyBuiltinTemplates) {
+      if (restoredIds.contains(legacy.id) || deletedIds.contains(legacy.id)) {
+        continue;
+      }
+      final apiKey = (await keyStore.readApiKey(legacy.id) ?? '').trim();
+      final meta = metaMap[legacy.id] as Map<String, dynamic>?;
+      final savedModelsRaw = meta?['models'] as List? ?? const [];
+      if (apiKey.isEmpty && savedModelsRaw.isEmpty) continue;
+      final models = <ModelInfo>[
+        for (final m in savedModelsRaw.whereType<Map<String, dynamic>>())
+          ModelInfo(
+            id: m['id'] as String? ?? '',
+            name: m['name'] as String? ?? (m['id'] as String? ?? ''),
+            providerId: legacy.id,
+            providerName: legacy.name,
+            uid: _nextModelUid(),
+            isLocal: legacy.isLocal,
+            enabled: m['enabled'] as bool? ?? true,
+            supportsThinking: m['supportsThinking'] as bool? ?? false,
+            supportsVision: m['supportsVision'] as bool? ?? true,
+            contextWindow: (m['contextWindow'] as num?)?.toInt() ?? 128000,
+            maxTokens: (m['maxTokens'] as num?)?.toInt() ?? 16384,
+          ),
+      ];
+      restoredProviders.add(
+        legacy.copyWith(
+          apiKey: apiKey,
+          baseUrl: meta?['baseUrl'] as String? ?? legacy.baseUrl,
+          enabled: meta?['enabled'] as bool? ?? legacy.enabled,
+          models: models,
+        ),
+      );
     }
 
     final validSelectedProviderId =
@@ -694,6 +701,7 @@ class AppStateNotifier extends Notifier<AppState> {
         for (final p in state.providers)
           Object.hash(
             p.id,
+            p.apiFormat,
             p.baseUrl,
             p.apiKey,
             p.enabled,
@@ -1126,6 +1134,7 @@ class AppStateNotifier extends Notifier<AppState> {
   void updateProvider(
     String providerId, {
     String? name,
+    ProviderApiFormat? apiFormat,
     String? apiKey,
     String? baseUrl,
     bool? enabled,
@@ -1144,6 +1153,16 @@ class AppStateNotifier extends Notifier<AppState> {
               badgeText: (trimmedName != null && trimmedName.isNotEmpty)
                   ? trimmedName.substring(0, 1).toUpperCase()
                   : p.badgeText,
+              apiFormat: apiFormat ?? p.apiFormat,
+              apiKeyEnvVar: apiFormat != null
+                  ? apiFormat.defaultApiKeyEnvVar
+                  : p.apiKeyEnvVar,
+              description: (apiFormat != null &&
+                      (p.description == p.apiFormat.defaultDescription ||
+                          p.description == '自定义 OpenAI 兼容接口' ||
+                          p.description == '自定义兼容接口'))
+                  ? apiFormat.defaultDescription
+                  : p.description,
               apiKey: apiKey ?? p.apiKey,
               baseUrl: baseUrl ?? p.baseUrl,
               enabled: enabled ?? p.enabled,
@@ -1331,7 +1350,8 @@ class AppStateNotifier extends Notifier<AppState> {
     required String name,
     required String baseUrl,
     required String apiKey,
-    required String defaultModelId,
+    String defaultModelId = '',
+    ProviderApiFormat apiFormat = ProviderApiFormat.openaiCompatible,
     String? description,
   }) {
     final trimmedName = name.trim();
@@ -1339,8 +1359,9 @@ class AppStateNotifier extends Notifier<AppState> {
     final trimmedModel = defaultModelId.trim();
     if (trimmedName.isEmpty || trimmedUrl.isEmpty) return;
 
-    final id = 'custom_${DateTime.now().millisecondsSinceEpoch}';
+    final id = 'custom_${DateTime.now().microsecondsSinceEpoch}';
     final badge = trimmedName.substring(0, 1).toUpperCase();
+    final isLocal = TitleGenerationService.isLocalBaseUrl(trimmedUrl);
     final models = <ModelInfo>[
       if (trimmedModel.isNotEmpty)
         ModelInfo(
@@ -1349,6 +1370,7 @@ class AppStateNotifier extends Notifier<AppState> {
           providerId: id,
           providerName: trimmedName,
           uid: _nextModelUid(),
+          isLocal: isLocal,
           enabled: true,
         ),
     ];
@@ -1358,12 +1380,14 @@ class AppStateNotifier extends Notifier<AppState> {
       name: trimmedName,
       description: (description?.trim().isNotEmpty ?? false)
           ? description!.trim()
-          : '自定义 OpenAI 兼容接口',
+          : apiFormat.defaultDescription,
       badgeText: badge,
       baseUrl: trimmedUrl,
-      apiKeyEnvVar: 'OPENAI_API_KEY',
+      apiKeyEnvVar: apiFormat.defaultApiKeyEnvVar,
+      apiFormat: apiFormat,
       apiKey: apiKey.trim(),
       enabled: true,
+      isLocal: isLocal,
       isCustom: true,
       models: models,
     );
@@ -1371,7 +1395,8 @@ class AppStateNotifier extends Notifier<AppState> {
     state = state.copyWith(
       providers: [...state.providers, created],
       selectedProviderId: id,
-      activeModel: state.activeModel ?? (models.isNotEmpty ? models.first : null),
+      activeModel:
+          state.activeModel ?? (models.isNotEmpty ? models.first : null),
       clearProbeStatusMessage: true,
     );
 
@@ -1442,51 +1467,30 @@ class AppStateNotifier extends Notifier<AppState> {
 
   void _persistProvidersMeta({Future<void>? pendingWrite}) {
     final db = _db;
-    final meta = <String, dynamic>{
-      for (final p in state.providers)
-        if (!p.isCustom)
-          p.id: {
-            'baseUrl': p.baseUrl,
-            'enabled': p.enabled,
-            'models': [
-              for (final m in p.models)
-                {
-                  'id': m.id,
-                  'name': m.name,
-                  'enabled': m.enabled,
-                  'supportsThinking': m.supportsThinking,
-                  'supportsVision': m.supportsVision,
-                  'contextWindow': m.contextWindow,
-                  'maxTokens': m.maxTokens,
-                },
-            ],
-          },
-    };
-
     final customList = [
       for (final p in state.providers)
-        if (p.isCustom)
-          {
-            'id': p.id,
-            'name': p.name,
-            'description': p.description,
-            'badgeText': p.badgeText,
-            'baseUrl': p.baseUrl,
-            'apiKeyEnvVar': p.apiKeyEnvVar,
-            'enabled': p.enabled,
-            'models': [
-              for (final m in p.models)
-                {
-                  'id': m.id,
-                  'name': m.name,
-                  'enabled': m.enabled,
-                  'supportsThinking': m.supportsThinking,
-                  'supportsVision': m.supportsVision,
-                  'contextWindow': m.contextWindow,
-                  'maxTokens': m.maxTokens,
-                },
-            ],
-          },
+        {
+          'id': p.id,
+          'name': p.name,
+          'description': p.description,
+          'badgeText': p.badgeText,
+          'baseUrl': p.baseUrl,
+          'apiKeyEnvVar': p.apiKeyEnvVar,
+          'apiFormat': p.apiFormat.name,
+          'enabled': p.enabled,
+          'models': [
+            for (final m in p.models)
+              {
+                'id': m.id,
+                'name': m.name,
+                'enabled': m.enabled,
+                'supportsThinking': m.supportsThinking,
+                'supportsVision': m.supportsVision,
+                'contextWindow': m.contextWindow,
+                'maxTokens': m.maxTokens,
+              },
+          ],
+        },
     ];
 
     unawaited(() async {
@@ -1494,7 +1498,7 @@ class AppStateNotifier extends Notifier<AppState> {
         await pendingWrite;
       }
       if (db != null) {
-        await db.setKv('providers_meta', jsonEncode(meta));
+        await db.setKv('providers_meta', '{}');
         await db.setKv('custom_providers', jsonEncode(customList));
       }
       await ref.read(settingsWindowServiceProvider).broadcastSync(
@@ -2437,45 +2441,57 @@ class AppStateNotifier extends Notifier<AppState> {
     return toolName;
   }
 
-  static List<ProviderConfig> _seedProviders() => const [
-        ProviderConfig(
-          id: 'anthropic',
-          name: 'Anthropic',
-          description: '官方 API · Claude 系列模型',
-          badgeText: 'A',
-          baseUrl: 'https://api.anthropic.com/v1',
-          apiKeyEnvVar: 'ANTHROPIC_API_KEY',
-          models: [],
-        ),
-        ProviderConfig(
-          id: 'openai',
-          name: 'OpenAI',
-          description: 'OpenAI 官方接口',
-          badgeText: 'O',
-          baseUrl: 'https://api.openai.com/v1',
-          apiKeyEnvVar: 'OPENAI_API_KEY',
-          models: [],
-        ),
-        ProviderConfig(
-          id: 'google',
-          name: 'Google Gemini',
-          description: 'Gemini 官方接口',
-          badgeText: 'G',
-          baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-          apiKeyEnvVar: 'GEMINI_API_KEY',
-          models: [],
-        ),
-        ProviderConfig(
-          id: 'ollama',
-          name: 'Ollama (本地)',
-          description: '本地离线推理接口',
-          badgeText: 'L',
-          baseUrl: 'http://127.0.0.1:11434/v1',
-          apiKeyEnvVar: 'OLLAMA_API_KEY',
-          isLocal: true,
-          models: [],
-        ),
-      ];
+  /// 首次启动不预置任何供应商，由用户按需选择协议格式添加。
+  static List<ProviderConfig> _seedProviders() => const [];
+
+  /// 仅用于迁移旧版本已实际配置过 API Key 或模型的历史内置供应商模板。
+  static const List<ProviderConfig> _legacyBuiltinTemplates = [
+    ProviderConfig(
+      id: 'anthropic',
+      name: 'Anthropic',
+      description: 'Anthropic接口',
+      badgeText: 'A',
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKeyEnvVar: 'ANTHROPIC_API_KEY',
+      apiFormat: ProviderApiFormat.anthropic,
+      isCustom: true,
+      models: [],
+    ),
+    ProviderConfig(
+      id: 'openai',
+      name: 'OpenAI',
+      description: 'OpenAI 兼容接口',
+      badgeText: 'O',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKeyEnvVar: 'OPENAI_API_KEY',
+      apiFormat: ProviderApiFormat.openaiCompatible,
+      isCustom: true,
+      models: [],
+    ),
+    ProviderConfig(
+      id: 'google',
+      name: 'Google Gemini',
+      description: 'Google Gemini接口',
+      badgeText: 'G',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKeyEnvVar: 'GEMINI_API_KEY',
+      apiFormat: ProviderApiFormat.googleGemini,
+      isCustom: true,
+      models: [],
+    ),
+    ProviderConfig(
+      id: 'ollama',
+      name: 'Ollama (本地)',
+      description: 'OpenAI 兼容接口',
+      badgeText: 'L',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      apiKeyEnvVar: 'OLLAMA_API_KEY',
+      apiFormat: ProviderApiFormat.openaiCompatible,
+      isLocal: true,
+      isCustom: true,
+      models: [],
+    ),
+  ];
 
   static List<McpServerConfig> _seedMcpServers() => const [];
 }

@@ -1360,11 +1360,12 @@ class _ModelsTabState extends State<_ModelsTab> {
     }
   }
 
-  /// 弹窗编辑已有供应商的连接配置（API Key、Base URL 与连通性诊断）。
+  /// 弹窗编辑已有供应商的连接配置（名称、接口协议、API Key、Base URL 与连通性诊断）。
   Future<void> _showEditProviderConfigDialog(ProviderConfig provider) async {
     final nameCtrl = TextEditingController(text: provider.name);
     final keyCtrl = TextEditingController(text: provider.apiKey);
     final urlCtrl = TextEditingController(text: provider.baseUrl);
+    var selectedFormat = provider.apiFormat;
     var obscureKey = true;
     var isProbing = false;
     String? probeMessage = provider.latencyMs != null
@@ -1387,7 +1388,10 @@ class _ModelsTabState extends State<_ModelsTab> {
                 probeMessage = '正在检测连通性...';
               });
               final draft = provider.copyWith(
-                name: provider.isCustom ? nameCtrl.text.trim() : provider.name,
+                name: nameCtrl.text.trim().isNotEmpty
+                    ? nameCtrl.text.trim()
+                    : provider.name,
+                apiFormat: selectedFormat,
                 apiKey: keyCtrl.text,
                 baseUrl: urlCtrl.text.trim(),
               );
@@ -1421,22 +1425,52 @@ class _ModelsTabState extends State<_ModelsTab> {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        '环境变量 ${provider.apiKeyEnvVar} · API Key 安全存入系统钥匙串',
+                        '环境变量 ${selectedFormat.defaultApiKeyEnvVar} · API Key 安全存入系统钥匙串',
                         style: TextStyle(
                           fontSize: 12.5,
                           color: dc.textSecondary,
                         ),
                       ),
                       const SizedBox(height: 16),
-                      if (provider.isCustom) ...[
-                        _dialogField(ctx, '供应商名称', nameCtrl, hint: '例如：DeepSeek'),
-                        const SizedBox(height: 12),
-                      ],
+                      Text(
+                        '接口格式',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: dc.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      BentoPillSegmentBar<ProviderApiFormat>(
+                        selected: selectedFormat,
+                        items: [
+                          for (final f in ProviderApiFormat.values)
+                            (f, f.label),
+                        ],
+                        onChanged: (nextFormat) {
+                          setDialogState(() {
+                            final prevDefault = selectedFormat.defaultBaseUrl;
+                            selectedFormat = nextFormat;
+                            final curUrl = urlCtrl.text.trim();
+                            if (curUrl.isEmpty || curUrl == prevDefault) {
+                              urlCtrl.text = nextFormat.defaultBaseUrl;
+                            }
+                          });
+                        },
+                      ),
+                      const SizedBox(height: 12),
+                      _dialogField(
+                        ctx,
+                        '供应商名称',
+                        nameCtrl,
+                        hint: selectedFormat.nameHint,
+                      ),
+                      const SizedBox(height: 12),
                       _dialogField(
                         ctx,
                         'API Key',
                         keyCtrl,
-                        hint: '输入 API Key（注入内置 Pi 环境变量）',
+                        hint: selectedFormat.apiKeyHint,
                         obscure: obscureKey,
                         mono: true,
                         suffixIcon: _buildApiKeyVisibilityButton(
@@ -1452,7 +1486,7 @@ class _ModelsTabState extends State<_ModelsTab> {
                         ctx,
                         'API Base URL',
                         urlCtrl,
-                        hint: 'https://api.example.com/v1',
+                        hint: selectedFormat.defaultBaseUrl,
                         mono: true,
                       ),
                       const SizedBox(height: 14),
@@ -1519,8 +1553,7 @@ class _ModelsTabState extends State<_ModelsTab> {
                             label: '保存',
                             variant: M3eButtonVariant.filled,
                             onPressed: () {
-                              if (urlCtrl.text.trim().isEmpty) return;
-                              if (provider.isCustom &&
+                              if (urlCtrl.text.trim().isEmpty ||
                                   nameCtrl.text.trim().isEmpty) {
                                 return;
                               }
@@ -1542,7 +1575,8 @@ class _ModelsTabState extends State<_ModelsTab> {
     if (saved == true) {
       widget.notifier.updateProvider(
         provider.id,
-        name: provider.isCustom ? nameCtrl.text.trim() : null,
+        name: nameCtrl.text.trim(),
+        apiFormat: selectedFormat,
         apiKey: keyCtrl.text,
         baseUrl: urlCtrl.text.trim(),
         latencyMs: probedLatencyMs,
@@ -1554,11 +1588,82 @@ class _ModelsTabState extends State<_ModelsTab> {
     urlCtrl.dispose();
   }
 
-  Future<void> _showAddCustomProviderDialog() async {
+  /// 点击「添加」按钮时弹出协议格式菜单，选中后进入自动预填对应地址的添加弹窗。
+  Future<void> _promptFormatAndAddProvider(BuildContext anchorContext) async {
+    final dc = anchorContext.dc;
+    final buttonBox = anchorContext.findRenderObject() as RenderBox?;
+    final overlay =
+        Overlay.of(anchorContext).context.findRenderObject() as RenderBox?;
+    if (buttonBox == null || overlay == null) {
+      await _showAddProviderDialog(ProviderApiFormat.openaiCompatible);
+      return;
+    }
+
+    final buttonRect = Rect.fromPoints(
+      buttonBox.localToGlobal(Offset.zero, ancestor: overlay),
+      buttonBox.localToGlobal(
+        buttonBox.size.bottomRight(Offset.zero),
+        ancestor: overlay,
+      ),
+    );
+
+    final selectedFormat = await showMenu<ProviderApiFormat>(
+      context: anchorContext,
+      color: dc.cardBg,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(DontChatTokens.radiusMd),
+      ),
+      position: RelativeRect.fromRect(
+        Rect.fromLTWH(
+          buttonRect.left,
+          buttonRect.bottom + 6,
+          buttonRect.width,
+          1,
+        ),
+        Offset.zero & overlay.size,
+      ),
+      items: [
+        for (final format in ProviderApiFormat.values)
+          PopupMenuItem<ProviderApiFormat>(
+            key: ValueKey('add_provider_format_${format.name}'),
+            value: format,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  format.label,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: dc.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  format.menuSubtitle,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: dc.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+
+    if (!mounted || selectedFormat == null) return;
+    await _showAddProviderDialog(selectedFormat);
+  }
+
+  /// 打开指定协议格式的「添加供应商」配置弹窗，并自动预填该协议的官方 Base URL。
+  Future<void> _showAddProviderDialog(ProviderApiFormat format) async {
     final nameCtrl = TextEditingController();
-    final urlCtrl = TextEditingController(text: 'https://api.deepseek.com/v1');
+    final urlCtrl = TextEditingController(text: format.defaultBaseUrl);
     final keyCtrl = TextEditingController();
-    final modelCtrl = TextEditingController(text: 'deepseek-chat');
+    final modelCtrl = TextEditingController();
     var obscureKey = true;
 
     final confirmed = await showDialog<bool>(
@@ -1577,27 +1682,58 @@ class _ModelsTabState extends State<_ModelsTab> {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Text(
-                        '添加自定义模型提供商',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          color: dc.textPrimary,
-                        ),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '添加 ${format.label} 供应商',
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                                color: dc.textPrimary,
+                              ),
+                            ),
+                          ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
+                              color: dc.accentSoft,
+                              borderRadius: BorderRadius.circular(
+                                DontChatTokens.radiusBadge,
+                              ),
+                            ),
+                            child: Text(
+                              format.label,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: dc.accentFg,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        '支持 DeepSeek、OpenRouter、硅基流动等 OpenAI 兼容接口',
+                        format.menuSubtitle,
                         style: TextStyle(fontSize: 12.5, color: dc.textSecondary),
                       ),
                       const SizedBox(height: 16),
-                      _dialogField(ctx, '名称', nameCtrl, hint: '例如：DeepSeek'),
+                      _dialogField(
+                        ctx,
+                        '名称',
+                        nameCtrl,
+                        hint: format.nameHint,
+                      ),
                       const SizedBox(height: 10),
                       _dialogField(
                         ctx,
                         'API Base URL',
                         urlCtrl,
-                        hint: 'https://api.deepseek.com/v1',
+                        hint: format.defaultBaseUrl,
                         mono: true,
                       ),
                       const SizedBox(height: 10),
@@ -1605,7 +1741,7 @@ class _ModelsTabState extends State<_ModelsTab> {
                         ctx,
                         'API Key（可选）',
                         keyCtrl,
-                        hint: 'sk-...',
+                        hint: format.apiKeyHint,
                         obscure: obscureKey,
                         mono: true,
                         suffixIcon: _buildApiKeyVisibilityButton(
@@ -1619,9 +1755,9 @@ class _ModelsTabState extends State<_ModelsTab> {
                       const SizedBox(height: 10),
                       _dialogField(
                         ctx,
-                        '默认模型 ID',
+                        '默认模型 ID（可选）',
                         modelCtrl,
-                        hint: '例如：deepseek-chat',
+                        hint: format.defaultModelHint,
                         mono: true,
                       ),
                       const SizedBox(height: 20),
@@ -1663,6 +1799,7 @@ class _ModelsTabState extends State<_ModelsTab> {
         baseUrl: urlCtrl.text,
         apiKey: keyCtrl.text,
         defaultModelId: modelCtrl.text,
+        apiFormat: format,
       );
     }
 
@@ -1771,13 +1908,16 @@ class _ModelsTabState extends State<_ModelsTab> {
                     ),
                   ),
                 ),
-                M3eIconButton(
-                  icon: LucideIcons.plus,
-                  tooltip: '添加自定义提供商',
-                  size: 28,
-                  iconSize: 15,
-                  variant: M3eIconButtonVariant.tonal,
-                  onPressed: _showAddCustomProviderDialog,
+                Builder(
+                  builder: (btnCtx) => M3eIconButton(
+                    key: const ValueKey('add_provider_column_button'),
+                    icon: LucideIcons.plus,
+                    tooltip: '添加供应商',
+                    size: 28,
+                    iconSize: 15,
+                    variant: M3eIconButtonVariant.tonal,
+                    onPressed: () => _promptFormatAndAddProvider(btnCtx),
+                  ),
                 ),
               ],
             ),
@@ -1844,7 +1984,7 @@ class _ModelsTabState extends State<_ModelsTab> {
                 ),
                 const SizedBox(height: 14),
                 Text(
-                  '暂无模型提供商',
+                  '暂无模型供应商',
                   style: TextStyle(
                     fontSize: 15,
                     fontWeight: FontWeight.w700,
@@ -1853,16 +1993,19 @@ class _ModelsTabState extends State<_ModelsTab> {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  '添加一个 OpenAI 兼容或自定义模型接口以开始对话',
+                  '点击下方按钮选择 OpenAI 兼容、Anthropic 或 Google Gemini 格式添加供应商',
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 12.5, color: dc.textSecondary),
                 ),
                 const SizedBox(height: 18),
-                M3ePillButton(
-                  label: '添加自定义提供商',
-                  icon: LucideIcons.plus,
-                  variant: M3eButtonVariant.filled,
-                  onPressed: _showAddCustomProviderDialog,
+                Builder(
+                  builder: (btnCtx) => M3ePillButton(
+                    key: const ValueKey('empty_state_add_provider_button'),
+                    label: '添加供应商',
+                    icon: LucideIcons.plus,
+                    variant: M3eButtonVariant.filled,
+                    onPressed: () => _promptFormatAndAddProvider(btnCtx),
+                  ),
                 ),
               ],
             ),
@@ -2107,12 +2250,15 @@ class _ModelsTabState extends State<_ModelsTab> {
                       separatorBuilder: (_, _) => const SizedBox(width: 8),
                       itemBuilder: (context, index) {
                         if (index == widget.state.providers.length) {
-                          return M3ePillButton(
-                            label: '添加',
-                            icon: LucideIcons.plus,
-                            variant: M3eButtonVariant.tonal,
-                            compact: true,
-                            onPressed: _showAddCustomProviderDialog,
+                          return Builder(
+                            builder: (btnCtx) => M3ePillButton(
+                              label: '添加',
+                              icon: LucideIcons.plus,
+                              variant: M3eButtonVariant.tonal,
+                              compact: true,
+                              onPressed: () =>
+                                  _promptFormatAndAddProvider(btnCtx),
+                            ),
                           );
                         }
                         final p = widget.state.providers[index];
